@@ -118,7 +118,9 @@
       "stopping: everything is frozen before anything is killed",
       "stopping is not confirmed when a process stays, or when the answers fail",
       "after a lost runner, a process that shows up late is still found",
-      "one look is never enough"
+      "one look is never enough",
+      "a computer that freezes right after the kill still gets its looks",
+      "time in which the computer was frozen does not count as time without a process"
     ],
     "test/unit/policy.test.mjs": [
       "a socket in a folder is found, also deep inside"
