@@ -296,8 +296,8 @@ test('Ubuntu: when bubblewrap itself cannot start, its own step is shown', () =>
 });
 
 test('the path of the home folder is too long before a socket no longer fits in it', { skip: process.platform === 'win32' && 'Windows has no such limit here' }, async (t) => {
-  // The advice says 80 characters. The limit is a few characters higher, and differs a little between versions of Node.
-  assert.equal(pathTooLong(path.join('/', 'h'.repeat(79), '.sandboxing')), false);
+  // What the advice says fits, also with the /private that macOS adds to some paths.
+  assert.equal(pathTooLong(path.join('/private', 'h'.repeat(40), '.sandboxing')), false);
   const base = fs.mkdtempSync('/tmp/sbx-');
   t.after(() => fs.rmSync(base, { recursive: true }));
   for (const length of [70, 80, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 110]) {

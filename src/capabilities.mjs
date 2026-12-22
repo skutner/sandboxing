@@ -112,7 +112,7 @@ export function judge(findings) {
 
   if (findings.isRoot) refuse('root', 'This app is running as root, so the sandbox would protect very little.', 'Start it as an ordinary user.');
   if (!findings.stateRootPrivate) refuse('state-root', "Other users can open this app's folder.", 'Make sure that only you can open it, then start again.');
-  if (findings.pathTooLong) refuse('path', 'The path of your home folder is too long, so the app cannot test the sandbox completely.', 'Start the app with HOME set to a folder of yours with a shorter path, at most 80 characters.');
+  if (findings.pathTooLong) refuse('path', 'The path of your home folder is too long, so the app cannot test the sandbox completely.', 'Start the app with HOME set to a folder of yours with a much shorter path: at most 40 characters, without accented letters.');
   if (findings.setuidBubblewrap) refuse('setuid', 'bubblewrap is installed with root rights, which is not safe to use here.', 'Reinstall the bubblewrap package of your system.');
   if (!findings.tools?.folders) refuse('node', findings.tools?.problem ?? 'Node could not be found.');
   if (!engine.supported) {

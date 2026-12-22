@@ -43,10 +43,13 @@ export async function* decode(stream) {
  * cause even when the user pressed Stop at the same moment.
  * @param {object | undefined} ended the runner's last message
  * @param {string} [asked] why the app asked the runner to stop
+ * @param {{ log?: string }} [more] what the runner itself complained about. On Windows it shares
+ *   the memory limit with the program, so it can run out of memory before it can say so.
  */
-export function endingOf(ended, asked) {
+export function endingOf(ended, asked, { log = '' } = {}) {
   if (ended?.stoppedFor) return ended.stoppedFor;
   if (ended?.timedOut) return 'time';
+  if (!ended && log.includes('process out of memory')) return 'memory';
   if (asked) return asked;
   // After an error nobody knows how far the command came, so this is not a normal end.
   return ended && !ended.error ? 'exited' : 'runner-lost';

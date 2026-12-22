@@ -185,7 +185,7 @@ export function startRunner({ ref, spec, limits, onOutput = () => {}, onUsage = 
     ready.resolve(null);
     const { confirmed } = await killRun(ref, { lost: !ended || Boolean(ended.error) });
     return {
-      ending: endingOf(ended, asked),
+      ending: endingOf(ended, asked, { log }),
       exitCode: ended?.exitCode ?? null,
       usage: ended?.usage ?? {},
       warnings: ended?.warnings ?? [],

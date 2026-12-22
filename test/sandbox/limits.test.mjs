@@ -80,8 +80,8 @@ describe('limits', { concurrency: true }, () => {
       const held = [];
       const more = () => { if (held.length < 48) { held.push(Buffer.alloc(16 << 20, 1)); setTimeout(more, 10); } };
       more();` });
-    const { ending, confirmed, usage, error } = await run.done;
-    assert.deepEqual({ ending, confirmed, error }, { ending: 'memory', confirmed: true, error: undefined }, JSON.stringify(usage));
+    const { ending, confirmed, usage, error, log } = await run.done;
+    assert.deepEqual({ ending, confirmed, error }, { ending: 'memory', confirmed: true, error: undefined }, JSON.stringify({ usage, log }));
   });
 
   // Linux and Windows refuse the next process instead of ending the run. The ending still

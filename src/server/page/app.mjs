@@ -25,7 +25,7 @@ const ENDING_WORDS = {
   memory: 'The run was stopped because it reached the memory limit.',
   processes: 'The run was stopped because it reached the limit for processes.',
   disk: 'The app stopped the run to protect your disk.', // the problem says which limit it was
-  'runner-lost': 'The part of the app that watches the run ended unexpectedly.',
+  'runner-lost': 'The part of the app that watches the run ended unexpectedly. This can happen when a run reaches its memory limit.',
   interrupted: 'The app was closed during the run.',
 };
 
