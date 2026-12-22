@@ -122,6 +122,7 @@ export function applyInRunner(name, { memoryMb, cpuPercent, maxProcesses }) {
       const { ever, refused } = accounting(job);
       const peakBytes = Number(now.readBigUInt64LE(136));
       // Windows refuses memory instead of ending the program, and the peak counts the refused request.
+      // It counts a refused process only in some cases, so a run can hit that limit and still end as `exited`.
       const stoppedFor = memoryMb && peakBytes >= memoryMb * 1048576 ? 'memory' : refused > 0 ? 'processes' : null;
       return { stoppedFor, peakMemoryMb: Math.round(peakBytes / 1048576), processesEver: ever };
     },

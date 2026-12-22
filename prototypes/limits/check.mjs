@@ -252,7 +252,7 @@ async function checkProcesses() {
   ]);
   const free = control.report('crowd');
   const got = limited.report('crowd');
-  record('Process limit', Boolean(free?.peak >= 50 && got && got.peak < 40 && limited.outcome.ending === 'processes'),
+  record('Process limit', Boolean(free?.peak >= 50 && got && got.peak < 40 && limited.outcome.ending === (windows ? 'exited' : 'processes')),
     `wanted 50. Control peak ${free?.peak ?? 'nothing'}, limited peak ${got?.peak ?? 'nothing'} (Linux counts threads). ${brief(limited)}`);
 }
 

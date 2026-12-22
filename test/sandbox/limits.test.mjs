@@ -73,13 +73,15 @@ describe('limits', { concurrency: true }, () => {
   });
 
   // Linux and Windows refuse the next process instead of ending the run. The ending still
-  // names the limit, because the program could not do what it wanted.
+  // names the limit on Linux, because the program could not do what it wanted. Windows does
+  // not say that it refused anything.
   test('processes', async () => {
     const run = begin({ limits: { maxProcesses: linux ? 100 : 16 }, program: `
       const { spawn } = require('child_process');
       for (let i = 0; i < 40; i += 1) spawn(process.execPath, ['-e', 'setTimeout(() => {}, 3000)'], { stdio: 'ignore' }).on('error', () => {});` });
     const { ending, confirmed, usage, error } = await run.done;
-    assert.deepEqual({ ending, confirmed, error }, { ending: 'processes', confirmed: true, error: undefined }, JSON.stringify(usage));
+    assert.deepEqual({ ending, confirmed, error }, { ending: windows ? 'exited' : 'processes', confirmed: true, error: undefined }, JSON.stringify(usage));
+    if (windows) assert.ok(usage.processesEver <= 17, JSON.stringify(usage)); // 16 and the console host
   });
 
   test('time', async () => {

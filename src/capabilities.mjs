@@ -157,7 +157,11 @@ export function judge(findings) {
       environment: { label: 'enforced' },
       memory: { note: memoryNote, ...memory },
       cpu: limit('cpu'),
-      processes: { ...(platform === 'linux' && { note: 'Counts threads too.' }), ...processes },
+      processes: {
+        ...(platform === 'linux' && { note: 'Counts threads too.' }),
+        ...(platform === 'win32' && { note: 'More programs cannot start, but the run goes on.' }),
+        ...processes,
+      },
       time: { label: mac ? 'watched' : 'enforced' },
       disk: { label: 'watched', note: 'Checked every two seconds, so a run can go over before it is stopped.' },
     },
@@ -177,10 +181,9 @@ export function judge(findings) {
 
 /** A new process, because MXC remembers its first answer, and the user can fix a problem. */
 const describeEngine = () => new Promise((resolve) => {
-  const adapter = JSON.stringify(new URL('./engine/mxc.mjs', import.meta.url).href);
+  const program = fileURLToPath(new URL('./engine/describe.mjs', import.meta.url));
   const { env } = launchCommand(newRef(), {});
-  const program = `import { describe } from ${adapter}; process.stdout.write(JSON.stringify(describe()), () => process.exit(0));`;
-  execFile(process.execPath, ['--input-type=module', '-e', program], { env, timeout: 30000, windowsHide: true }, (error, stdout) => {
+  execFile(process.execPath, [program], { env, timeout: 30000, windowsHide: true }, (error, stdout) => {
     try {
       resolve(JSON.parse(stdout));
     } catch {

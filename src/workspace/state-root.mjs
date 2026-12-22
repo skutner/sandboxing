@@ -48,7 +48,8 @@ export async function openStateRoot({ base } = {}) {
   await makePrivate(root);
   await makePrivate(path.join(root, 'runs'));
   await makePrivate(path.join(root, 'tools'));
-  return { root };
+  // Windows can also reach a folder by a short name such as RUNNER~1. removeRun needs the real one.
+  return { root: await fs.realpath(root) };
 }
 
 // ---------------------------------------------------------------------------

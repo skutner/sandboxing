@@ -43,7 +43,7 @@ describe('disk watch', { concurrency: true }, () => {
     await sleep(100);
     assert.equal(calls.length, 1);
     assert.equal(calls[0].reason, 'limit');
-    assert.ok(calls[0].usedMb > 3 && calls[0].usedMb < 3.1);
+    assert.ok(calls[0].usedMb >= 3 && calls[0].usedMb < 3.1);
   });
 
   test('the first count is done before `ready`, so early growth is seen', posix, async (t) => {
