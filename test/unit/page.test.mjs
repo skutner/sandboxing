@@ -1,8 +1,12 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { test } from 'node:test';
-import { CONTROLS, ENDINGS, LABELS, RUN_STATES } from '../../src/contracts.mjs';
-import { createOutputWindow, groupOf, labelWords, size, startsTicked, tooManyToSend, toRanges } from '../../src/server/page/app.mjs';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { AppError, CONTROLS, ENDINGS, LABELS, RUN_STATES } from '../../src/contracts.mjs';
+import { startServer } from '../../src/server/http.mjs';
+import { createOutputWindow, cut, groupOf, labelWords, processLimitText, size, startsTicked, tooManyToSend, toRanges } from '../../src/server/page/app.mjs';
+import { createFakeManager } from '../fixtures/fake-manager.mjs';
+import { openTab } from '../fixtures/page-stand-in.mjs';
 
 const read = (name) => fs.readFileSync(new URL(`../../src/server/page/${name}`, import.meta.url), 'utf8');
 const html = read('index.html');
@@ -59,7 +63,7 @@ test('every input has a label, and every id that is referred to exists once', ()
   }
   const used = [...html.matchAll(/\s(?:for|aria-labelledby|aria-describedby|data-browse)="([^"]+)"/g)].flatMap(([, list]) => list.split(' '));
   assert.deepEqual(used.filter((id) => !ids.includes(id)), []);
-  const inScript = [...script.matchAll(/\$\('([^']+)'\)/g)].map(([, id]) => id).filter((id) => id !== 'memoryMb');
+  const inScript = [...script.matchAll(/\$\('([^']+)'\)/g)].map(([, id]) => id).filter((id) => !['memoryMb', 'process-limit'].includes(id)); // made by the script
   assert.deepEqual(inScript.filter((id) => !ids.includes(id)), []);
 });
 
@@ -105,19 +109,491 @@ test('neighbours are sent as pairs, so 250,000 changes fit in one request', () =
 });
 
 test('long output keeps its start and its end', () => {
-  const add = createOutputWindow({ head: 10, tail: 20 });
+  const output = createOutputWindow({ head: 10, tail: 20 });
   const shown = new Set();
   let dropped;
   for (let n = 0; n < 20; n += 1) {
     const item = { n, length: 5 };
     shown.add(item);
-    const result = add(item);
+    const result = output.add(item);
     result.remove.forEach((old) => shown.delete(old));
     dropped = result.dropped;
   }
   assert.deepEqual([...shown].map(({ n }) => n), [0, 1, 16, 17, 18, 19]);
   assert.equal(dropped, 70);
-  const huge = { length: 100 };
-  assert.equal(createOutputWindow({ head: 10, tail: 20 })(huge).remove.length, 0, 'the newest piece is always shown');
+  assert.equal(createOutputWindow({ head: 10, tail: 20 }).add({ length: 100 }).remove.length, 0, 'the newest piece is always shown');
   assert.deepEqual([999, 1500, 3400000].map(size), ['999 bytes', '1.5 KB', '3.4 MB']);
+});
+
+test('text that is added to a piece counts too', () => {
+  const output = createOutputWindow({ head: 10, tail: 20 });
+  const [first, second, third] = [{ length: 11 }, { length: 5 }, { length: 1 }];
+  output.add(first);
+  output.add(second);
+  assert.deepEqual(output.grow(5), { remove: [first], dropped: 11 });
+  output.add(third);
+  assert.deepEqual(output.grow(15), { remove: [second], dropped: 21 });
+});
+
+test('text is cut into pieces, never inside a character', () => {
+  assert.deepEqual(cut('abcdefgh', 3, 4), ['abc', 'defg', 'h']);
+  assert.deepEqual(cut('ab😀cd', 3, 3), ['ab', '😀c', 'd']);
+  assert.deepEqual(cut('', 3, 3), []);
+  const text = '😀'.repeat(50);
+  assert.ok(cut(text, 1, 7).every((piece) => piece.isWellFormed()) && cut(text, 1, 7).join('') === text);
+});
+
+// ---------------------------------------------------------------------------
+// The page's own script, run against the real server with a stand-in for the browser
+
+/** Opens the page and signs in. `change` may replace methods of the fake manager. */
+async function open(t, { change, speed, ...options } = {}) {
+  const manager = createFakeManager(options);
+  change?.(manager);
+  const printed = [];
+  const server = await startServer({ manager, print: (line) => printed.push(line) });
+  const tabs = [];
+  t.after(async () => {
+    tabs.forEach((tab) => tab.close());
+    await server.close();
+    const { run } = manager.state();
+    if (run?.state === 'running') await manager.stop(run.id); // the fake run would go on
+  });
+  const another = (token) => {
+    const tab = openTab(server, { token, speed });
+    tabs.push(tab);
+    return tab;
+  };
+  const page = another();
+  page.$('code').value = server.newCode();
+  page.$('code').pressEnter();
+  await page.until(() => page.view() !== 'signin', 'signed in');
+  return { manager, printed, page, another };
+}
+
+const boxes = (page) => page.document.querySelectorAll('[data-n]');
+const ticked = (page) => boxes(page).filter((box) => box.checked).map((box) => Number(box.dataset.n));
+const rows = (page, id) => page.$(id).querySelectorAll('.path').map((path) => path.textContent);
+/** The result lists as { heading: [items] }. */
+const lists = (page) => {
+  const headings = page.$('result-lists').querySelectorAll('h2').map((heading) => heading.textContent);
+  const items = page.$('result-lists').querySelectorAll('ul').map((list) => list.querySelectorAll('li').map((item) => item.textContent));
+  return Object.fromEntries(headings.map((heading, i) => [heading, items[i]]));
+};
+
+function fill(page, command = 'npm test') {
+  page.$('source-path').value = '/';
+  page.$('command').value = command;
+}
+
+async function runToReview(page, command, github = false) {
+  if (page.view() !== 'setup') throw new Error(`the page shows ${page.view()}`);
+  fill(page, command);
+  if (github) {
+    page.document.querySelector('[value="github"]').click();
+    page.$('source-url').value = 'https://github.com/owner/project';
+  }
+  page.$('start').click();
+  await page.until(() => page.view() === 'review' && boxes(page).length > 0 && page.$('more').disabled === false, 'the review');
+}
+
+/** Waits until the page asks for nothing more. */
+async function quiet(page) {
+  for (let asked = 0; asked !== page.sent.length;) {
+    asked = page.sent.length;
+    await sleep(80);
+  }
+}
+
+/** Opens the same run in a second tab, and waits until that tab has asked for all it needs. */
+async function secondReview(page, another) {
+  const second = another(page.token());
+  await second.until(() => second.view() === 'review' && boxes(second).length > 0);
+  await quiet(second);
+  return second;
+}
+
+async function discard(page) {
+  page.$('discard').click();
+  assert.equal(page.$('confirm').open, true);
+  page.$('confirm-discard').click();
+  await page.until(() => page.view() === 'result');
+}
+
+test('review: ordinary files start ticked; files to look at first and files that cannot be kept do not', async (t) => {
+  const { page } = await open(t);
+  await runToReview(page);
+  assert.deepEqual(ticked(page), [1, 2, 3, 4, 9]);
+  assert.deepEqual(rows(page, 'risky-files'), ['notes.txt', 'invoice\\u{202E}fdp.exe', 'READ\\u{200B}ME.md', 'safe.txt\\u{A}deleted: nothing.txt', 'package.json', '.vscode/tasks.json', 'bin/tool']);
+  assert.deepEqual(rows(page, 'fixed-files'), ['current']);
+  assert.equal(page.shows('review-cut'), false);
+  assert.equal(page.text('keep-count'), '5 files are ticked.');
+});
+
+test('review: after a run that was cut off, the page says so and nothing is ticked', async (t) => {
+  const { page } = await open(t);
+  await runToReview(page, 'memory');
+  assert.deepEqual(ticked(page), []);
+  assert.ok(boxes(page).length > 5);
+  assert.equal(page.shows('review-cut'), true);
+  assert.match(page.text('review-cut'), /cut off/);
+});
+
+/** Gives the changes a new seal, as when the manager had to collect them again. */
+function reseal(manager) {
+  const { state, changes } = manager;
+  const sealId = 'b'.repeat(64);
+  manager.state = () => { const now = state(); return { ...now, run: { ...now.run, sealId } }; };
+  manager.changes = (...args) => ({ ...changes(...args), sealId });
+}
+
+test('review: a changed seal is explained, and nothing is ticked', async (t) => {
+  const { page, manager } = await open(t);
+  await runToReview(page);
+  assert.equal(page.shows('review-changed'), false);
+  reseal(manager);
+  page.$('keep').click();
+  await page.until(() => page.shows('review-changed') && boxes(page).length > 0);
+  assert.match(page.text('review-changed'), /changed since you looked at them/);
+  assert.deepEqual(ticked(page), []);
+  assert.equal(page.focused.id, 'review-title', 'a screen reader is taken to it');
+  assert.equal(manager.calls.filter(([name]) => name === 'keep').length, 0);
+});
+
+test('review: a seal that changed before more files are loaded is noticed', async (t) => {
+  const { page, manager } = await open(t);
+  await runToReview(page, 'huge');
+  await quiet(page); // so that only the button can notice it
+  assert.equal(page.shows('more-block'), true);
+  reseal(manager);
+  page.$('more').click();
+  await page.until(() => page.shows('review-changed') && boxes(page).length > 1000);
+  assert.deepEqual(ticked(page), []);
+});
+
+test('setup: a limit that is not available here is named, and accepted by ticking it', async (t) => {
+  const { page, manager } = await open(t, { scenario: 'gap' });
+  assert.equal(page.$('maxProcesses').disabled, true);
+  assert.equal(page.text('maxProcesses-gap'), 'Run without a limit on processes');
+  assert.deepEqual(['memoryMb', 'cpuPercent', 'timeSeconds', 'diskMb'].filter((name) => page.shows(`${name}-gap`)), []);
+  fill(page);
+  page.$('start').click();
+  await page.until(() => page.text('form-error') !== '');
+  assert.equal(page.focused.id, 'maxProcesses-accept');
+  page.$('maxProcesses-accept').click();
+  page.$('start').click();
+  await page.until(() => page.view() === 'review');
+  assert.deepEqual(manager.calls.filter(([name]) => name === 'start').map(([, request]) => request.acknowledged), [[], ['processes']]);
+});
+
+test('setup: without a network, neither the network nor an install command can be chosen', async (t) => {
+  const { page, manager } = await open(t, { scenario: 'no-network' });
+  const [off, on] = page.document.getElementsByName('network');
+  assert.deepEqual([off.checked, on.checked, on.disabled, page.$('install').disabled], [true, false, true, true]);
+  on.click();
+  page.$('install').value = 'npm install';
+  fill(page);
+  page.$('start').click();
+  await page.until(() => page.view() === 'review');
+  const [, request] = manager.calls.find(([name]) => name === 'start');
+  assert.deepEqual([request.network, request.install], [false, undefined]);
+});
+
+test('setup: with a network, both can be chosen', async (t) => {
+  const { page, manager } = await open(t);
+  page.document.getElementsByName('network')[1].click();
+  page.$('install').value = 'npm install';
+  fill(page);
+  page.$('start').click();
+  await page.until(() => page.view() === 'review');
+  const [, request] = manager.calls.find(([name]) => name === 'start');
+  assert.deepEqual([request.network, request.install], [true, 'npm install']);
+});
+
+test('setup: the page says what happens at the limit for processes', async (t) => {
+  const mac = await open(t);
+  assert.equal(mac.page.text('process-limit'), 'The run stops at the limit.');
+  const linux = await open(t, { scenario: 'linux' });
+  assert.equal(linux.page.text('process-limit'), 'At the limit no more can start, but the run goes on.');
+  assert.equal(processLimitText('unavailable'), '');
+  assert.match(html, /environment variables of your other running programs/);
+  assert.doesNotMatch(html, /Settings and passwords held/);
+});
+
+test('Enter on a tick box or a choice sends nothing; Enter on the button does', async (t) => {
+  const { page, manager } = await open(t);
+  fill(page);
+  page.document.getElementsByName('network')[0].pressEnter();
+  await sleep(30);
+  assert.deepEqual(manager.calls, []);
+  await runToReview(page);
+  boxes(page)[0].pressEnter();
+  await sleep(30);
+  assert.equal(manager.calls.filter(([name]) => name === 'keep').length, 0);
+  assert.equal(page.view(), 'review');
+  page.$('keep').pressEnter();
+  await page.until(() => page.view() === 'result');
+  assert.equal(manager.calls.filter(([name]) => name === 'keep').length, 1);
+});
+
+test('Keep: written and deleted files are listed apart, with the place of the originals', async (t) => {
+  const { page } = await open(t);
+  await runToReview(page);
+  page.$('keep').click();
+  await page.until(() => page.view() === 'result');
+  assert.equal(page.text('result-title'), 'The changes are in your folder');
+  assert.equal(page.text('result-text'), '4 files written and 1 file deleted in your folder.');
+  const shown = lists(page);
+  assert.deepEqual(shown['Deleted from your folder (1)'], ['docs/old.md']);
+  assert.equal(shown['Written to your folder (4)'].includes('docs/old.md'), false);
+  assert.equal(page.shows('result-backup'), true);
+  assert.match(page.text('result-backup'), /replaced or deleted stay here for 7 days: .*backup$/);
+});
+
+test('Keep: when nothing was replaced, no place for originals is named', async (t) => {
+  const { page } = await open(t);
+  await runToReview(page);
+  page.$('tick-none').click();
+  boxes(page).find((box) => box.dataset.n === '2').click();
+  page.$('keep').click();
+  await page.until(() => page.view() === 'result');
+  assert.deepEqual(lists(page), { 'Written to your folder (1)': ['src/new file with spaces.js'] });
+  assert.equal(page.shows('result-backup'), false);
+});
+
+test('Keep: a partly completed one names what reached the folder and what did not', async (t) => {
+  const { page } = await open(t);
+  await runToReview(page, 'partial');
+  page.$('keep').click();
+  await page.until(() => page.view() === 'result');
+  assert.equal(page.text('result-title'), 'Only some of the changes are in your folder');
+  const shown = lists(page);
+  assert.deepEqual(Object.keys(shown), ['Not kept (1)', 'Written to your folder (3)', 'Deleted from your folder (1)']);
+  assert.deepEqual(shown['Not kept (1)'], ['src/index.js – This file changed in your folder after the run started.']);
+  assert.doesNotMatch(page.$('view-result').textContent, /Nothing was written/);
+});
+
+test('Keep: a conflict with nothing written stays in the review and lists the files', async (t) => {
+  const { page } = await open(t);
+  await runToReview(page, 'npm test', true);
+  page.$('destination').value = '/taken';
+  page.$('keep').click();
+  await page.until(() => page.text('keep-error') !== '');
+  assert.match(page.text('keep-error'), /^Nothing was written.*invoice/);
+  assert.equal(page.view(), 'review');
+  assert.equal(ticked(page).length, 5, 'the ticks stay');
+});
+
+test('two tabs: Discard after a Keep in the other tab does not say that the folder is as it was', async (t) => {
+  const { page, another } = await open(t);
+  await runToReview(page);
+  const second = await secondReview(page, another);
+  page.$('keep').click();
+  await page.until(() => page.view() === 'result');
+  await discard(second);
+  assert.equal(second.text('result-title'), 'The copy is deleted');
+  assert.match(second.text('result-text'), /kept files stay in your folder/);
+  assert.doesNotMatch(second.text('result-text'), /as it was/);
+  assert.equal(second.shows('result-backup'), true);
+});
+
+test('two tabs: coming back to the review of a run that is over shows how it ended', async (t) => {
+  for (const [end, words] of [['keep', /were kept before/], ['discard', /was discarded before/]]) {
+    const { page, another } = await open(t);
+    await runToReview(page);
+    const second = await secondReview(page, another);
+    if (end === 'keep') page.$('keep').click();
+    else await discard(page);
+    await page.until(() => page.view() === 'result');
+    second.document.fire('visibilitychange');
+    await second.until(() => second.view() === 'result');
+    assert.match(second.text('result-text'), words);
+  }
+});
+
+test('Discard without a Keep says that the folder is as it was, and the page can start again', async (t) => {
+  const { page } = await open(t);
+  await runToReview(page);
+  await discard(page);
+  assert.match(page.text('result-text'), /Your own folder is as it was/);
+  page.$('again').click();
+  await page.until(() => page.view() === 'setup');
+});
+
+test('Keep that fails halfway shows Finish and the reason, and Finish works', async (t) => {
+  const { page, manager } = await open(t, { change: (fake) => {
+    const { keep, state } = fake;
+    let half = false;
+    fake.state = () => { const now = state(); return half ? { ...now, run: { ...now.run, state: 'keeping' } } : now; };
+    fake.keep = async (id, choice) => {
+      if (choice.changes.length > 0) {
+        half = true;
+        throw new AppError('failed', 'There is no space left on the disk.');
+      }
+      half = false;
+      return keep(id, { ...choice, changes: [1, 3] });
+    };
+  } });
+  await runToReview(page);
+  page.$('keep').click();
+  await page.until(() => page.text('result-error') !== '');
+  assert.equal(page.text('result-title'), 'Keeping files was interrupted');
+  const { length } = page.sent;
+  page.$('connection-retry').click(); // looks at the state once more
+  await page.until(() => page.sent.length > length);
+  await sleep(30);
+  assert.equal(page.text('result-error'), 'There is no space left on the disk.');
+  assert.equal(page.text('again'), 'Finish');
+  page.$('again').click();
+  await page.until(() => page.text('result-title') === 'The changes are in your folder');
+  assert.deepEqual(lists(page), { 'Written to your folder (1)': ['src/index.js'], 'Deleted from your folder (1)': ['docs/old.md'] });
+  assert.equal(manager.state().run.state, 'done');
+});
+
+test('a second tab says that Keep is at work, not that it was interrupted, and then how it ended', async (t) => {
+  let release;
+  const { page, another } = await open(t, { change: (fake) => {
+    const { keep, state } = fake;
+    let working = false;
+    fake.state = () => { const now = state(); return working ? { ...now, run: { ...now.run, state: 'keeping' } } : now; };
+    fake.keep = async (...args) => {
+      working = true;
+      await new Promise((resolve) => { release = resolve; });
+      working = false;
+      return keep(...args);
+    };
+  } });
+  await runToReview(page);
+  page.$('keep').click();
+  await page.until(() => release !== undefined);
+  const second = another(page.token());
+  await second.until(() => second.view() === 'result');
+  assert.equal(second.text('result-title'), 'Keeping the files');
+  assert.notEqual(second.text('again'), 'Finish');
+  release();
+  await second.until(() => second.text('result-title') === 'This run is finished');
+  assert.match(second.text('result-text'), /stay in your folder/);
+});
+
+test('a refresh during this tab’s own Keep does not take its result away', async (t) => {
+  const { page, manager } = await open(t, { change: (fake) => {
+    const { keep } = fake;
+    fake.keep = async (...args) => { const result = await keep(...args); await sleep(60); return result; };
+  } });
+  await runToReview(page);
+  page.$('keep').click();
+  for (const state of ['keeping', 'done']) {
+    await page.until(() => manager.state().run.state === state);
+    page.document.fire('visibilitychange');
+    await sleep(20);
+    assert.equal(page.view(), 'review', `while the state is ${state}`);
+  }
+  await page.until(() => page.view() === 'result');
+  assert.equal(page.text('result-title'), 'The changes are in your folder');
+});
+
+test('after a restart, an interrupted Keep offers Finish', async (t) => {
+  const { page } = await open(t, { run: { state: 'keeping', sealId: 'a' } });
+  assert.deepEqual([page.text('result-title'), page.text('again')], ['Keeping files was interrupted', 'Finish']);
+});
+
+const running = { state: 'running', request: { source: { kind: 'folder', path: '/' }, command: 'x', network: false, limits: {} } };
+
+test('output without line breaks is trimmed like any other', async (t) => {
+  const { page } = await open(t, { run: running, change: (fake) => {
+    fake.events = async function* events(id, after, signal) {
+      for (let n = after + 1; n <= 160 && !signal.aborted; n += 1) {
+        yield { n, at: 0, type: 'output', phase: 'run', stream: 'stdout', text: 'x'.repeat(50000) };
+        if (n % 20 === 0) await sleep(60);
+      }
+      await new Promise((resolve) => { signal.addEventListener('abort', resolve); });
+    };
+  } });
+  await page.until(() => /is not shown here/.test(page.text('output')), 'something was left out');
+  await sleep(300);
+  const { length } = page.text('output');
+  assert.ok(length > 4e6 && length < 5.3e6, `${length} of 8,000,000 characters are on the page`);
+  assert.match(page.text('output'), /About 3\.\d MB from the middle/);
+});
+
+test('a line that arrives in parts stays one line', async (t) => {
+  const { page } = await open(t, { run: running, change: (fake) => {
+    fake.events = async function* events(id, after, signal) {
+      for (const [i, text] of ['one ', 'line\n', 'next'].entries()) {
+        yield { n: i + 1, at: 0, type: 'output', phase: 'run', stream: 'stdout', text };
+        await sleep(80);
+      }
+      await new Promise((resolve) => { signal.addEventListener('abort', resolve); });
+    };
+  } });
+  await page.until(() => page.text('output').endsWith('next'));
+  assert.deepEqual(page.$('output').children.map((block) => block.textContent), ['one line\n', 'next']);
+});
+
+test('a stream that keeps failing is tried again with growing pauses, then given up; the user can try again', async (t) => {
+  const opened = [];
+  let works = false;
+  const { page, printed } = await open(t, { run: running, speed: 50, change: (fake) => {
+    fake.events = async function* events(id, after, signal) {
+      opened.push(performance.now());
+      yield { n: 1, at: 0, type: 'output', phase: 'run', stream: 'stdout', text: 'x' };
+      if (!works) throw new Error('broken log');
+      await new Promise((resolve) => { signal.addEventListener('abort', resolve); });
+    };
+  } });
+  await page.until(() => /has stopped trying/.test(page.text('connection-text')));
+  assert.match(page.text('connection-text'), /The connection was cut off/);
+  const { length } = opened;
+  assert.ok(length === 6 || length === 7, `opened ${length} times`);
+  const pauses = opened.slice(1).map((time, i) => time - opened[i]);
+  assert.ok(pauses.at(-1) > pauses.at(-3) * 2, `pauses in ms: ${pauses.map(Math.round)}`);
+  await sleep(400);
+  assert.equal(opened.length, length, 'nothing more is tried');
+  assert.equal(printed.filter((line) => line === 'Unexpected error: broken log').length, length, 'the terminal names each failure');
+  works = true;
+  page.$('connection-retry').click();
+  await page.until(() => opened.length === length + 1 && !page.shows('connection'));
+});
+
+test('a diff that could not be loaded can be asked for again', async (t) => {
+  let fail = true;
+  const { page } = await open(t, { change: (fake) => {
+    const { change } = fake;
+    fake.change = async (...args) => {
+      if (fail) throw new AppError('failed', 'It could not be read.');
+      return change(...args);
+    };
+  } });
+  await runToReview(page);
+  const [button] = page.$('plain-files').querySelectorAll('button');
+  const row = button.closest('li');
+  button.click();
+  await page.until(() => row.querySelector('.diff .error') !== null);
+  assert.match(button.textContent, /^Try again/);
+  fail = false;
+  button.click();
+  await page.until(() => row.querySelector('.diff .added') !== null);
+  assert.equal(row.querySelector('.diff .error'), null);
+  assert.deepEqual([button.getAttribute('aria-expanded'), row.querySelectorAll('.diff').length], ['true', 1]);
+  button.click();
+  await page.until(() => row.querySelector('.diff').hidden);
+});
+
+test('a page that cannot load keeps the user signed in and can try again', async (t) => {
+  let fail = false;
+  const { page, another } = await open(t, { change: (fake) => {
+    const { state } = fake;
+    fake.state = () => { if (fail) throw new AppError('failed', 'Busy for a moment.'); return state(); };
+  } });
+  fail = true;
+  const second = another(page.token());
+  await second.until(() => second.view() === 'result');
+  assert.equal(second.text('result-title'), 'This page could not load');
+  assert.equal(second.token(), page.token());
+  fail = false;
+  second.$('again').click();
+  await second.until(() => second.view() === 'setup');
+  const expired = another('A'.repeat(43));
+  await expired.until(() => expired.view() === 'signin');
+  assert.equal(expired.token(), undefined, 'a token that is refused is forgotten');
 });

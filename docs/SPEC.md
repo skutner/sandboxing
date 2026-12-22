@@ -288,14 +288,14 @@ P1 starts after the coordinator hands over `prototypes/limits` and the workflow.
 | Call | Result |
 |---|---|
 | `POST /api/session { code }` | `{ token }`; 401 wrong, 429 too fast |
-| `GET /api/state` | capabilities, labels, setup steps, current run |
+| `GET /api/state` | capabilities, labels, setup steps, current run, and `keeps: { atWork, done }`, which tells a Keep that is working from one that was interrupted |
 | `POST /api/capabilities/check` | 202; repeats the self-test; 409 during a run |
 | `POST /api/folders { path }` | subfolder names, for the picker |
 | `POST /api/runs { source, command, install?, network, readable[], limits, acknowledged[] }` | 201 `{ id }`; 400 names the field; 409 if a run is active or a gap is not acknowledged |
-| `POST /api/runs/:id/stop`, `/discard` | 202; safe to repeat |
+| `POST /api/runs/:id/stop`, `/discard` | 202; safe to repeat. Discard returns `{ kept }`, true when files of this run had already reached the folder |
 | `GET /api/runs/:id/events?after=N` | streamed JSON lines, read with `fetch` |
 | `GET /api/runs/:id/changes?cursor=`, `/changes/:n` | pages of changes; one diff |
-| `POST /api/runs/:id/keep { sealId, changes[], destination? }` | 200 with `written` and `conflicts`, which can both hold files when something changed during Keep; 409 with conflicts only when nothing was written. `changes` holds numbers and `[from, to]` pairs, so that a large project fits in the body |
+| `POST /api/runs/:id/keep { sealId, changes[], destination? }` | 200 with `written` and `conflicts`, which can both hold files when something changed during Keep; 409 with conflicts only when nothing was written. `deleted` names the files in `written` that were deleted, when that is known. `changes` holds numbers and `[from, to]` pairs, so that a large project fits in the body |
 
 Errors: `{ error: { code, message } }`, already passed through `visible()`.
 

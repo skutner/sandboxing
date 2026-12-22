@@ -18,7 +18,10 @@
     </ol>
   </header>
 
-  <p id="connection" class="notice caution" role="status" hidden></p>
+  <div id="connection" class="notice caution" hidden>
+    <p id="connection-text" role="status"></p>
+    <button type="button" id="connection-retry">Try again</button>
+  </div>
   <p id="announce" class="unseen" role="status"></p>
 
   <main>
@@ -139,12 +142,12 @@
         </details>
         <h3>Other programs</h3>
         <div class="control" data-control="environment">
-          <div class="field"><p>Settings and passwords held by your other running programs stay hidden. This is always on.</p></div>
+          <div class="field"><p>The environment variables of your other running programs stay hidden. These are named settings, and some hold passwords. This is always on.</p></div>
           <p class="strength" id="environment-strength"></p>
         </div>
 
         <h2>Limits</h2>
-        <p>The run stops when it reaches one of these. Processor use is only slowed down.</p>
+        <p>The run stops when it reaches the limit for memory, time or disk. The processor limit only slows it down.</p>
         <div id="limits"></div>
 
         <div id="notes-block" hidden>
@@ -178,6 +181,7 @@
     <section id="view-review" aria-labelledby="review-title" hidden>
       <h1 id="review-title" tabindex="-1">Review the changes</h1>
       <p id="review-ending"></p>
+      <p id="review-changed" class="notice caution" hidden>The files changed since you looked at them. This is the new list, and nothing is ticked.</p>
       <p id="review-cut" class="notice caution" hidden></p>
       <p id="review-problem" class="notice caution" hidden></p>
       <p id="review-intro">Nothing has reached your own folder yet. Tick the files to keep.</p>
@@ -232,7 +236,8 @@
     <section id="view-result" aria-labelledby="result-title" hidden>
       <h1 id="result-title" tabindex="-1"></h1>
       <p id="result-text"></p>
-      <ul id="result-files" class="code"></ul>
+      <p id="result-backup" class="notice" hidden></p>
+      <div id="result-lists"></div>
       <p id="result-error" class="error" role="alert"></p>
       <p><button type="button" class="primary" id="again"></button></p>
     </section>
@@ -251,7 +256,7 @@
 
   <dialog id="confirm" aria-labelledby="confirm-title" aria-describedby="confirm-text">
     <h2 id="confirm-title">Discard everything?</h2>
-    <p id="confirm-text">The copy and all its changes are deleted. Your own folder stays as it is.</p>
+    <p id="confirm-text">The copy and all its changes are deleted. Files that are already in your own folder are not touched.</p>
     <p class="line">
       <button type="button" id="confirm-cancel">Go back</button>
       <button type="button" class="stop" id="confirm-discard">Discard everything</button>

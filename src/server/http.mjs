@@ -63,7 +63,8 @@ export async function startServer({ manager, port = 0, print = console.log, time
     try {
       await answer(request, response);
     } catch (error) {
-      sendError(response, error);
+      // A client that left, or was cut off for being slow, is not a fault of the app.
+      if (!(error?.code === 'ECONNRESET' && request.destroyed)) sendError(response, error);
     }
   });
   server.maxConnections = 100;
@@ -126,17 +127,20 @@ export async function startServer({ manager, port = 0, print = console.log, time
   }
 
   function sendError(response, error) {
-    if (response.headersSent || response.destroyed) {
-      response.destroy(); // a cut-off stream must not look like a finished one
-      return;
-    }
     let status = error instanceof Refusal ? error.status : undefined;
     if (error instanceof AppError) status = ERROR_STATUS[error.code];
-    if (status === undefined) {
+    const answered = response.headersSent || response.destroyed;
+    if (status === undefined || response.headersSent) {
       // The message may hold anything, so the page only hears that something failed.
       // The terminal gets the message as one line, so it cannot pretend to be another message.
       say(`Unexpected error: ${error?.message ?? error}`);
       for (const line of String(error?.stack).split('\n')) if (/^\s+at /.test(line)) say(line);
+    }
+    if (answered) {
+      response.destroy(); // a cut-off stream must not look like a finished one
+      return;
+    }
+    if (status === undefined) {
       sendJson(response, 500, { error: { code: 'failed', message: 'Something went wrong inside the app. The terminal shows the details.' } });
       return;
     }

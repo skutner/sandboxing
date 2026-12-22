@@ -151,7 +151,9 @@ test('no answer allows another site to read it, and preflight requests are refus
   }
 });
 
-test('every kind of answer carries every security header', async () => {
+test('every kind of answer carries every security header', async (t) => {
+  const failing = await open({ manager: Object.assign(createFakeManager(), { start: async () => { throw new Error('broken'); } }) });
+  t.after(() => failing.server.close());
   const id = await startRun(app, { command: 'forever' });
   const stream = await app.get(`api/runs/${id}/events`);
   const answers = {
@@ -165,8 +167,10 @@ test('every kind of answer carries every security header', async () => {
     'wrong origin': await app.post('api/runs', {}, { Origin: 'https://evil.example' }),
     'not found': await app.get('nothing'),
     'too large': await app.post('api/runs', 'x'.repeat(70000)),
-    'unexpected error': await app.post('api/runs/0123456789abcdef/keep', '['),
+    'malformed request': await app.post('api/runs/0123456789abcdef/keep', '['),
+    'unexpected error': await failing.post('api/runs', good()),
   };
+  assert.equal(answers['unexpected error'].status, 500);
   for (const [name, answer] of Object.entries(answers)) {
     for (const [header, value] of Object.entries(HEADERS)) assert.equal(answer.headers.get(header), value, `${header} on ${name}`);
   }
@@ -277,11 +281,16 @@ test('a body that is not a JSON object gets 400', async () => {
   const answer = await app.raw(['POST /api/session HTTP/1.1', `Host: ${app.host}`, `Origin: ${app.origin}`,
     'Content-Type: application/json', 'Content-Length: 13', 'Connection: close'], '{"code":"\\ud8');
   assert.equal(status(answer), 400);
+  // Valid JSON, apart from one byte that is not UTF-8.
+  const broken = Buffer.concat([Buffer.from(JSON.stringify(good()).slice(0, -1)), Buffer.from(',"install":"a'), Buffer.from([0xff]), Buffer.from('"}')]);
+  const response = await fetch(`${app.origin}/api/runs`, { method: 'POST', headers: { Origin: app.origin, 'Content-Type': 'application/json', Authorization: app.authorization }, body: broken });
+  assert.equal((await errorOf(response)).message, 'The request is not valid JSON.');
 });
 
 test('a body over 64 KB gets 413, with or without a length', async () => {
   const id = '0123456789abcdef';
-  assert.equal((await app.post(`api/runs/${id}/stop`, JSON.stringify({ a: 'x'.repeat(65536) }))).status, 413);
+  const large = await app.post(`api/runs/${id}/stop`, JSON.stringify({ a: 'x'.repeat(65536) }));
+  assert.deepEqual([large.status, large.headers.get('connection')], [413, 'close'], 'the rest of the body is not waited for');
   assert.equal((await app.post('api/runs', good({ command: 'x'.repeat(65000) }))).status, 201, 'just under the limit is accepted');
   const head = ['POST /api/runs HTTP/1.1', `Host: ${app.host}`, `Origin: ${app.origin}`, `Authorization: ${app.authorization}`, 'Content-Type: application/json'];
   const chunk = `4000\r\n${'x'.repeat(0x4000)}\r\n`;
@@ -380,6 +389,15 @@ test('unknown runs, changes, addresses and numbers are refused', async () => {
   await app.post(`api/runs/${id}/discard`);
 });
 
+test('calls without fields refuse any field', async () => {
+  const before = app.manager.calls.length;
+  for (const target of ['api/runs/0123456789abcdef/stop', 'api/runs/0123456789abcdef/discard', 'api/capabilities/check', 'api/folders']) {
+    const response = await app.post(target, { force: true });
+    assert.deepEqual([response.status, (await errorOf(response)).field], [400, 'force'], target);
+  }
+  assert.equal(app.manager.calls.length, before);
+});
+
 test('two starts at once: one runs, the other gets 409', async () => {
   const answers = await Promise.all([app.post('api/runs', good()), app.post('api/runs', good())]);
   assert.deepEqual(answers.map(({ status: code }) => code).sort(), [201, 409]);
@@ -418,11 +436,13 @@ test('Keep: a wrong seal, an empty choice and conflicts write nothing; a repeat 
   assert.equal((await errorOf(await keep({ sealId: 'other', changes: [[1, 9999]] }))).code, 'wrong-seal');
   for (const [field, body] of [
     ['changes', { sealId, changes: [] }], ['changes', { sealId, changes: [1, 1] }], ['changes', { sealId, changes: ['0'] }],
-    ['changes', { sealId, changes: [-1] }], ['changes', { sealId, changes: 'all' }], ['sealId', { changes: [1] }],
+    ['changes', { sealId, changes: [-1] }], ['changes', { sealId }], ['changes', { sealId, changes: { length: 1, 0: 1 } }], ['changes', { sealId, changes: 'all' }], ['sealId', { changes: [1] }],
     ['destination', { sealId, changes: [1], destination: 'here' }], ['force', { sealId, changes: [1], force: true }],
   ]) {
     const response = await keep(body);
-    assert.deepEqual([response.status, (await errorOf(response)).field], [400, field]);
+    const error = await errorOf(response);
+    assert.deepEqual([response.status, error.field], [400, field]);
+    assert.doesNotMatch(error.message, /Infinity|undefined/);
   }
   const blocked = await keep({ sealId, changes: [1], destination: '/taken' });
   assert.equal(blocked.status, 409);
@@ -432,8 +452,82 @@ test('Keep: a wrong seal, an empty choice and conflicts write nothing; a repeat 
   const first = await keep({ sealId, changes: [1, 2] });
   assert.equal(first.status, 200);
   const result = await first.json();
-  assert.deepEqual(result, { written: ['src/index.js', 'src/new file with spaces.js'], conflicts: [] });
+  assert.deepEqual(result, { written: ['src/index.js', 'src/new file with spaces.js'], deleted: [], conflicts: [] });
   assert.deepEqual(await (await keep({ sealId, changes: [1, 2] })).json(), result);
+});
+
+/** Starts a run and waits for the review. */
+async function review(target, command = 'npm test') {
+  const id = await startRun(target, { command });
+  const { sealId } = await reach(target, 'review');
+  return { id, sealId, keep: (changes) => target.post(`api/runs/${id}/keep`, { sealId, changes }) };
+}
+
+test('a partly completed Keep is a success with both lists; only a Keep that wrote nothing is a conflict', async () => {
+  const target = await open();
+  try {
+    const { id, keep } = await review(target, 'partial');
+    const response = await keep([[1, 3], 5]);
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), {
+      written: ['src/new file with spaces.js', 'docs/old.md', 'notes.txt'], // names are cleaned here as well
+      deleted: ['docs/old.md'],
+      conflicts: [{ path: 'src/index.js', reason: 'This file changed in your folder after the run started.' }],
+    });
+    assert.deepEqual((await (await target.get('api/state')).json()).keeps, { atWork: false, done: true });
+    assert.deepEqual(await (await target.post(`api/runs/${id}/discard`)).json(), { kept: true });
+    const next = await review(target, 'partial');
+    assert.equal((await next.keep([1])).status, 409);
+    assert.deepEqual(await (await target.post(`api/runs/${next.id}/discard`)).json(), { kept: false });
+  } finally {
+    await target.server.close();
+  }
+});
+
+test('names that Keep returns are cleaned', async () => {
+  const manager = createFakeManager();
+  const { keep } = manager;
+  manager.keep = async (...args) => ({ ...await keep(...args), conflicts: [{ path: HOSTILE.direction, reason: 'x\x1b[31m\u200by' }] });
+  const target = await open({ manager });
+  try {
+    const answer = await (await (await review(target)).keep([6, 7])).json();
+    assert.deepEqual(answer, {
+      written: ['invoice\\u{202E}fdp.exe', 'READ\\u{200B}ME.md'], deleted: [], conflicts: [{ path: 'invoice\\u{202E}fdp.exe', reason: 'x\\u{200B}y' }],
+    });
+  } finally {
+    await target.server.close();
+  }
+});
+
+test('while a Keep is at work, the state says so; when its files are not known, no names are guessed', async () => {
+  const manager = createFakeManager();
+  const { keep } = manager;
+  const gate = Promise.withResolvers();
+  manager.keep = async (...args) => { await gate.promise; return keep(...args); };
+  const target = await open({ manager });
+  try {
+    const keeps = async () => (await (await target.get('api/state')).json()).keeps;
+    const { keep: send } = await review(target);
+    assert.deepEqual(await keeps(), { atWork: false, done: false });
+    manager.changes = () => { throw new AppError('busy', 'This run has no changes to review.'); };
+    const answer = send([1]);
+    for (let i = 0; i < 100 && !(await keeps()).atWork; i += 1) await sleep(5);
+    assert.deepEqual(await keeps(), { atWork: true, done: false });
+    gate.resolve();
+    assert.deepEqual(await (await answer).json(), { written: ['src/index.js'], conflicts: [] });
+    assert.deepEqual(await keeps(), { atWork: false, done: true });
+  } finally {
+    await target.server.close();
+  }
+});
+
+test('Keep reaches the manager only for the current run, and only with its seal', async () => {
+  const { id, sealId, keep } = await review(app);
+  const before = app.manager.calls.length;
+  assert.equal((await app.post('api/runs/ffffffffffffffff/keep', { sealId, changes: [1] })).status, 404);
+  assert.equal((await app.post(`api/runs/${id}/keep`, { sealId: 'other', changes: [1] })).status, 409);
+  assert.equal(app.manager.calls.length, before);
+  assert.equal((await keep([1])).status, 200);
 });
 
 test('Keep accepts pairs, and the manager gets plain numbers', async () => {
@@ -511,6 +605,22 @@ test('hostile names, output and messages leave every call as inert text', async 
   await app.post(`api/runs/${id}/discard`);
 });
 
+test('what the state says about this computer and the run is cleaned; setup commands keep their lines', async () => {
+  const manager = createFakeManager({ run: { state: 'failed', problem: `x${HOSTILE.direction}`, heldBack: [HOSTILE.twoLines], skipped: [{ path: HOSTILE.title, reason: 'a\u200b' }] } });
+  const { capabilities } = manager.state();
+  capabilities.tools = [{ path: '/opt/\x1b]0;x\x07\u202E', reason: 'x' }];
+  capabilities.setup = [{ title: 'x', commands: ['one\ntwo\u200b'], undo: [] }];
+  const target = await open({ manager });
+  try {
+    const { capabilities: shown, run } = await (await target.get('api/state')).json();
+    assert.equal(shown.tools[0].path, '/opt/\\u{202E}');
+    assert.deepEqual(shown.setup[0].commands, ['one\ntwo\\u{200B}']);
+    assert.deepEqual([run.problem, run.heldBack, run.skipped], ['xinvoice\\u{202E}fdp.exe', ['safe.txt\\u{A}deleted: nothing.txt'], [{ path: 'notes.txt', reason: 'a\\u{200B}' }]]);
+  } finally {
+    await target.server.close();
+  }
+});
+
 test('text that an escape sequence would hide is pointed out in the review', async () => {
   const id = await startRun(app);
   await reach(app, 'review');
@@ -572,6 +682,16 @@ test('the folder picker lists real folders only, and cannot open a name it had t
   }
 });
 
+test('the folder picker stops at 1,000 folders and says so', async (t) => {
+  const folder = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'picker-')));
+  t.after(() => fs.rmSync(folder, { recursive: true }));
+  for (let i = 0; i < 1000; i += 1) fs.mkdirSync(path.join(folder, `f${i}`));
+  const list = async () => (await app.post('api/folders', { path: folder })).json();
+  assert.deepEqual((({ complete, folders }) => [complete, folders.length])(await list()), [true, 1000]);
+  fs.mkdirSync(path.join(folder, 'one more'));
+  assert.deepEqual((({ complete, folders }) => [complete, folders.length])(await list()), [false, 1000]);
+});
+
 // ---------------------------------------------------------------------------
 // The event stream
 
@@ -621,6 +741,73 @@ test('a client that reads slowly does not make the server collect output, and le
     socket.destroy();
     for (let i = 0; i < 100 && !seen.ended; i += 1) await sleep(10);
     assert.equal(seen.ended, true);
+  } finally {
+    await target.server.close();
+  }
+});
+
+test('a client that leaves while nothing happens ends the wait of the manager, and is not an error', async () => {
+  const manager = createFakeManager({ run: { state: 'running' } });
+  let left = false;
+  manager.events = async function* events(id, after, signal) {
+    yield { n: 1, at: 0, type: 'state', state: 'running' };
+    await new Promise((resolve) => { signal.addEventListener('abort', resolve); });
+    left = true;
+    throw signal.reason;
+  };
+  const target = await open({ manager });
+  try {
+    const { run } = await (await target.get('api/state')).json();
+    const stream = await target.get(`api/runs/${run.id}/events`);
+    const reader = stream.body.getReader();
+    await reader.read();
+    const printed = target.printed.length;
+    await reader.cancel();
+    for (let i = 0; i < 100 && !left; i += 1) await sleep(10);
+    assert.equal(left, true);
+    await sleep(20);
+    assert.deepEqual(target.printed.slice(printed), []);
+  } finally {
+    await target.server.close();
+  }
+});
+
+test('a stream that fails is cut off, never finished, and the terminal says why', async () => {
+  const manager = createFakeManager({ run: { state: 'running' } });
+  manager.events = async function* events() {
+    yield { n: 1, at: 0, type: 'state', state: 'running' };
+    await sleep(20);
+    throw new Error('broken \u202E log\nsecond line');
+  };
+  const target = await open({ manager });
+  try {
+    const { run } = await (await target.get('api/state')).json();
+    await assert.rejects((await target.get(`api/runs/${run.id}/events`)).text());
+    assert.ok(target.printed.includes('Unexpected error: broken \\u{202E} log\\u{A}second line'), target.printed.join('\n'));
+  } finally {
+    await target.server.close();
+  }
+});
+
+test('an unexpected error is printed even when the client has left', async () => {
+  const manager = createFakeManager({ run: { state: 'running' } });
+  const called = Promise.withResolvers();
+  const gate = Promise.withResolvers();
+  manager.stop = async () => { called.resolve(); await gate.promise; throw new Error('stop is broken'); };
+  const target = await open({ manager });
+  try {
+    const { run } = await (await target.get('api/state')).json();
+    const leave = new AbortController();
+    const answer = fetch(`${target.origin}/api/runs/${run.id}/stop`, {
+      method: 'POST', signal: leave.signal, headers: { Origin: target.origin, 'Content-Type': 'application/json', Authorization: target.authorization }, body: '{}',
+    }).catch(() => 'left');
+    await called.promise;
+    leave.abort();
+    assert.equal(await answer, 'left');
+    await sleep(50);
+    gate.resolve();
+    await sleep(20);
+    assert.ok(target.printed.includes('Unexpected error: stop is broken'));
   } finally {
     await target.server.close();
   }

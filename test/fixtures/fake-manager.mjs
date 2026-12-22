@@ -5,6 +5,7 @@
 // Press Enter for a new sign-in code. Words in the command choose what happens:
 //   forever  runs until Stop          memory  is stopped by the memory limit
 //   stuck    Stop fails once          crash   fails before there is anything to review
+//   partial  Keep cannot write one file
 //   large    too many files to keep   many    1,500 changed files (huge: 250,000)
 //
 // File names, output and messages are hostile on purpose and are NOT cleaned here, so the tests
@@ -27,7 +28,7 @@ const controls = {
     files: { label: 'enforced', note: 'A program can check whether a path it already knows exists.' },
     networkOff: { label: 'enforced' },
     networkOn: { label: 'enforced', note: 'Other devices on your local network may be reachable. IPv6 is not available.' },
-    environment: { label: 'enforced', note: 'The program cannot read settings and passwords held in the memory of your other programs.' },
+    environment: { label: 'enforced' },
     memory: { label: 'watched', note: 'Can go over before it is stopped. There is no fixed bound.' },
     cpu: { label: 'watched' },
     processes: { label: 'watched' },
@@ -40,7 +41,7 @@ controls.linux = {
   files: { label: 'enforced' },
   memory: { label: 'enforced', note: 'Includes about 75 MB used by the sandbox itself.' },
   cpu: { label: 'enforced' },
-  processes: { label: 'enforced', note: 'Threads count as processes.' },
+  processes: { label: 'enforced', note: 'Counts threads too.' },
   time: { label: 'enforced' },
 };
 controls['no-network'] = {
@@ -243,9 +244,10 @@ export function createFakeManager({ scenario = 'ready', stepMs = 5, run: savedRu
       calls.push(['discard', id]);
       if (find(id).state === 'done') return;
       if (ACTIVE_STATES.includes(run.state)) throw new AppError('busy', 'Stop the run first.');
+      if (run.state === 'keeping') throw new AppError('busy', 'Files from this run are being kept. Let that finish first.');
       enter('discarding');
       await sleep(stepMs * 2);
-      enter('done');
+      enter('done', { sealId: undefined });
     },
     async* events(id, after, signal) {
       find(id);
@@ -278,8 +280,12 @@ export function createFakeManager({ scenario = 'ready', stepMs = 5, run: savedRu
       if (chosen.some((change) => !change?.keepable)) throw new AppError('bad-request', 'One of these files cannot be kept.', { field: 'changes' });
       enter('keeping');
       await sleep(stepMs * 2);
-      kept = { written: chosen.map(({ path }) => path), conflicts: [] };
-      enter('done');
+      const paths = chosen.map(({ path }) => path);
+      kept = run.request.command.includes('partial')
+        ? { written: paths.slice(1), conflicts: [{ path: paths[0], reason: 'This file changed in your folder after the run started.' }] }
+        : { written: paths, conflicts: [] };
+      const replaced = chosen.some(({ before }) => before !== null) && run.request.source.kind === 'folder';
+      enter('done', replaced ? { backupFolder: `/Users/someone/.sandboxing/runs/${id}/backup` } : {});
       return kept;
     },
   };

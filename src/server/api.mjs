@@ -53,6 +53,8 @@ function list(value, field, most) {
   return value;
 }
 
+const wrongChoice = () => bad('changes', 'Choose files from this review only, in order and each one once.');
+
 function sourceOf(source) {
   if (source?.kind === 'folder') {
     onlyFields(source, ['kind', 'path'], 'source.');
@@ -93,10 +95,11 @@ function runRequest(body, ranges) {
 function changeNumbers(given, count) {
   const numbers = [];
   let last = 0; // the first change has number 1
-  for (const item of list(given, 'changes', Infinity)) {
+  if (!Array.isArray(given)) throw wrongChoice();
+  for (const item of given) {
     const [from, to] = Array.isArray(item) && item.length === 2 ? item : [item, item];
     if (!Number.isSafeInteger(from) || !Number.isSafeInteger(to) || from <= last || to < from || to > count) {
-      throw bad('changes', 'Choose files from this review only, in order and each one once.');
+      throw wrongChoice();
     }
     for (let n = from; n <= to; n += 1) numbers.push(n);
     last = to;
@@ -162,6 +165,42 @@ function shownChange(change) {
 /** @param {{ manager: import('../contracts.mjs').RunManager }} parts */
 export function createApi({ manager }) {
   const accepted = { status: 202, body: {} };
+  const kept = new Set(); // runs from which something reached the user's folder
+  let keepsAtWork = 0;
+
+  /**
+   * The files that Keep deletes instead of writing. Undefined when that is not known, as after a
+   * restart, when only the manager's journal is left.
+   */
+  function deletedPaths(id) {
+    const paths = new Set();
+    try {
+      for (let cursor = 0; cursor !== null;) {
+        const page = manager.changes(id, cursor);
+        for (const { path: name, kind } of page.changes) if (kind === 'deleted') paths.add(name);
+        cursor = page.next;
+      }
+    } catch (error) {
+      if (error instanceof AppError) return undefined;
+      throw error;
+    }
+    return paths;
+  }
+
+  async function keep(id, choice) {
+    const deleted = deletedPaths(id);
+    keepsAtWork += 1;
+    try {
+      const { written, conflicts } = await manager.keep(id, choice);
+      if (written.length > 0) kept.add(id);
+      else if (conflicts.length > 0) {
+        throw new AppError('conflict', 'Nothing was written, because some files are in the way or have changed.', { conflicts });
+      }
+      return { written, deleted: deleted && written.filter((name) => deleted.has(name)), conflicts };
+    } finally {
+      keepsAtWork -= 1;
+    }
+  }
 
   const events = async function* (id, after, signal) {
     for await (const event of manager.events(id, after, signal)) yield inert(event, visibleLines);
@@ -173,7 +212,9 @@ export function createApi({ manager }) {
     if (route === 'GET /api/state') {
       const { capabilities, ranges, defaults, run } = manager.state();
       // Setup commands can span lines, and come from the app itself.
-      return { status: 200, body: { capabilities: inert(capabilities, visibleLines), ranges, defaults, run: inert(run) } };
+      // The state "keeping" alone does not tell a Keep at work from one that was interrupted.
+      const keeps = { atWork: keepsAtWork > 0, done: kept.has(run?.id) };
+      return { status: 200, body: { capabilities: inert(capabilities, visibleLines), ranges, defaults, run: inert(run), keeps } };
     }
     if (route === 'POST /api/capabilities/check') {
       onlyFields(body, []);
@@ -197,7 +238,8 @@ export function createApi({ manager }) {
     if (task === 'POST stop' || task === 'POST discard') {
       onlyFields(body, []);
       await manager[action](id);
-      return accepted;
+      // Another tab may have kept files first. Then the user's folder is not as it was.
+      return action === 'discard' ? { status: 202, body: { kept: kept.has(id) } } : accepted;
     }
     if (task === 'GET events') {
       const after = wholeNumber(query.get('after') ?? '0', 'after');
@@ -217,11 +259,7 @@ export function createApi({ manager }) {
     if (task === 'POST keep') {
       const { run } = manager.state();
       if (run?.id !== id) throw new AppError('not-found', 'There is no such run.');
-      const { written, conflicts } = await manager.keep(id, keepChoice(body, run));
-      if (conflicts.length > 0) {
-        throw new AppError('conflict', 'Nothing was written, because some files are in the way or have changed.', { conflicts });
-      }
-      return { status: 200, body: inert({ written, conflicts }) };
+      return { status: 200, body: inert(await keep(id, keepChoice(body, run))) };
     }
     throw noSuchPage();
   }

@@ -5,13 +5,16 @@ const LABEL_WORDS = { enforced: 'enforced', watched: 'watched', unavailable: 'no
 const MAX_BODY_BYTES = 64 * 1024;
 const FILES_AT_ONCE = 2000;
 const NAMES_IN_RESULT = 1000;
+const BLOCK_LENGTH = 50000;
+/** Seconds between tries to follow a run. After the last one the page stops and says so. */
+const RETRY_PAUSES = [1, 2, 4, 8, 16];
 
 const LIMITS = [
-  { name: 'memoryMb', control: 'memory', title: 'Memory', unit: 'MB' },
-  { name: 'cpuPercent', control: 'cpu', title: 'Processor', unit: '%', hint: '100 % is one full processor core.' },
-  { name: 'maxProcesses', control: 'processes', title: 'Processes', unit: 'at once', hint: 'A process is one running program.' },
-  { name: 'timeSeconds', control: 'time', title: 'Time', unit: 'seconds' },
-  { name: 'diskMb', control: 'disk', title: 'New data on disk', unit: 'MB' },
+  { name: 'memoryMb', control: 'memory', title: 'Memory', without: 'Run without a memory limit', unit: 'MB' },
+  { name: 'cpuPercent', control: 'cpu', title: 'Processor', without: 'Run without a processor limit', unit: '%', hint: '100 % is one full processor core.' },
+  { name: 'maxProcesses', control: 'processes', title: 'Processes', without: 'Run without a limit on processes', unit: 'at once', hint: 'A process is one running program.' },
+  { name: 'timeSeconds', control: 'time', title: 'Time', without: 'Run without a time limit', unit: 'seconds' },
+  { name: 'diskMb', control: 'disk', title: 'New data on disk', without: 'Run without a disk limit', unit: 'MB' },
 ];
 
 const ENDING_WORDS = {
@@ -25,6 +28,9 @@ const ENDING_WORDS = {
   'runner-lost': 'The part of the app that watches the run ended unexpectedly.',
   interrupted: 'The app was closed during the run.',
 };
+
+/** States in which the output can still grow. */
+const ACTIVE = ['preparing', 'installing', 'running', 'stopping', 'sealing', 'stuck'];
 
 const STATE_WORDS = {
   preparing: 'Copying the project',
@@ -50,6 +56,12 @@ export function groupOf(change) {
 /** Only an ordinary file of a run that ended by itself starts ticked. */
 export const startsTicked = (change, ending) => ending === 'exited' && groupOf(change) === 'plain';
 
+/** What happens at the limit for processes. Only a watching app can stop the run for it. */
+export function processLimitText(label) {
+  if (label === 'watched') return 'The run stops at the limit.';
+  return label === 'enforced' ? 'At the limit no more can start, but the run goes on.' : '';
+}
+
 /** Three or more neighbours become one [from, to] pair, so that a large choice stays a small request. */
 export function toRanges(numbers) {
   const ranges = [];
@@ -69,23 +81,16 @@ export function size(bytes) {
 }
 
 /**
- * Keeps the first `head` and the last `tail` characters of a long output.
- * @returns {(item: { length: number }) => { remove: object[], dropped: number }} what to take off
- *   the page after adding an item, and how much was taken off in all
+ * Keeps the first `head` and the last `tail` characters of a long output. Both calls return the
+ * items to take off the page, and how much was taken off in all.
  */
 export function createOutputWindow({ head = 1e6, tail = 4e6 } = {}) {
   let first = 0;
   let last = 0;
   let dropped = 0;
   const items = [];
-  return (item) => {
+  const trim = () => {
     const remove = [];
-    if (items.length === 0 && first + item.length <= head) {
-      first += item.length;
-      return { remove, dropped };
-    }
-    items.push(item);
-    last += item.length;
     while (last > tail && items.length > 1) {
       const oldest = items.shift();
       last -= oldest.length;
@@ -94,14 +99,49 @@ export function createOutputWindow({ head = 1e6, tail = 4e6 } = {}) {
     }
     return { remove, dropped };
   };
+  return {
+    /** @param {{ length: number }} item */
+    add(item) {
+      if (items.length === 0 && first + item.length <= head) {
+        first += item.length;
+      } else {
+        items.push(item);
+        last += item.length;
+      }
+      return trim();
+    },
+    /** The newest item became longer. */
+    grow(extra) {
+      if (items.length === 0) {
+        first += extra;
+      } else {
+        items.at(-1).length += extra;
+        last += extra;
+      }
+      return trim();
+    },
+  };
+}
+
+/** Cuts text into pieces: at most `room` characters first, then `most`. Never inside a character. */
+export function cut(text, room, most) {
+  const pieces = [];
+  for (let start = 0; start < text.length;) {
+    let end = Math.min(text.length, start + Math.max(2, pieces.length === 0 ? room : most));
+    if (end < text.length && /[\ud800-\udbff]/.test(text[end - 1])) end -= 1;
+    pieces.push(text.slice(start, end));
+    start = end;
+  }
+  return pieces;
 }
 
 // ---------------------------------------------------------------------------
 // The page itself
 
-if (globalThis.document) openPage();
+if (globalThis.document) openPage(globalThis);
 
-function openPage() {
+/** Runs the page. The tests give it a stand-in for the browser. */
+export function openPage({ document, fetch, sessionStorage, navigator, scrollTo, setTimeout, setInterval }) {
   const $ = (id) => document.getElementById(id);
   const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
   const number = (value) => value.toLocaleString('en');
@@ -121,7 +161,9 @@ function openPage() {
   let state; // the last answer of /api/state
   let view;
   let dismissed; // a finished run the user has moved on from
-  let following; // the run whose events are being read
+  let ended; // the run whose result is on the page
+  let busy = false; // this tab is keeping or discarding, and shows the outcome itself
+  let following; // { id, stop, failures } while the events of a run are being read
   let review; // what the review page has loaded
 
   // --- Talking to the server -------------------------------------------------
@@ -177,18 +219,20 @@ function openPage() {
 
   function signOut() {
     sessionStorage.removeItem('token');
-    following?.abort();
-    following = undefined;
+    stopFollowing();
     go('signin');
     $('code').focus();
   }
 
-  async function refresh() {
+  /** Shows what the app says now. `problem` is an error to show there. */
+  async function refresh(problem) {
     state = await get('/api/state');
-    render();
+    if (!following?.failures && !output?.gaveUp) show('connection', false);
+    render(problem);
   }
 
-  function render() {
+  function render(problem) {
+    if (busy) return;
     const { capabilities, run } = state;
     fillCapabilities();
     if (run && run.id !== dismissed) {
@@ -197,29 +241,92 @@ function openPage() {
         return;
       }
       if (run.state === 'review') {
-        renderReview(run);
+        renderReview(run, problem);
         return;
       }
       if (run.state === 'keeping') {
-        renderInterruptedKeep();
+        if (state.keeps.atWork) renderKeepAtWork();
+        else renderInterruptedKeep(problem);
         return;
       }
       if (run.state === 'failed') {
-        renderResult('The run did not start', run.problem ?? 'There is nothing to review.', [], 'Set up another run');
+        renderResult({ title: 'The run did not start', text: run.problem ?? 'There is nothing to review.' });
+        return;
+      }
+      if (run.state === 'done' && (review?.id === run.id || run.backupFolder || view === 'result')) {
+        if (ended !== run.id) renderEnded(run, problem);
         return;
       }
     }
     go(capabilities.canRun ? 'setup' : 'blocked');
   }
 
-  function renderResult(title, text, files, button, action = () => { dismissed = state.run?.id; refresh().catch(offline); }) {
+  /** `lists` holds { title, items } with items of { path, reason }. */
+  function renderResult({ title, text, lists = [], problem, button = 'Set up another run', action = startAgain }) {
     $('result-text').textContent = text;
-    $('result-files').replaceChildren(...files.slice(0, NAMES_IN_RESULT).map((path) => el('li', {}, el('span', { className: 'path' }, path))),
-      ...(files.length > NAMES_IN_RESULT ? [el('li', {}, `and ${number(files.length - NAMES_IN_RESULT)} more`)] : []));
-    $('result-error').textContent = '';
+    $('result-lists').replaceChildren(...lists.filter(({ items }) => items.length > 0).flatMap(({ title: name, items }) => [
+      el('h2', {}, `${name} (${number(items.length)})`),
+      el('ul', {},
+        ...items.slice(0, NAMES_IN_RESULT).map(({ path, reason }) => el('li', {}, el('span', { className: 'path' }, path), reason ? ` – ${reason}` : undefined)),
+        items.length > NAMES_IN_RESULT ? el('li', {}, `and ${number(items.length - NAMES_IN_RESULT)} more`) : undefined),
+    ]));
+    const backup = state?.run?.state === 'done' && state.run.backupFolder;
+    show('result-backup', Boolean(backup));
+    $('result-backup').replaceChildren(...(backup ? ['The originals of the files that were replaced or deleted stay here for 7 days: ', el('span', { className: 'path' }, backup)] : []));
+    $('result-error').textContent = problem?.message ?? '';
     $('again').textContent = button;
     $('again').onclick = action;
     go('result', title);
+  }
+
+  function startAgain() {
+    dismissed = state.run?.id;
+    refresh().catch(offline);
+  }
+
+  const files = (count) => `${number(count)} ${count === 1 ? 'file' : 'files'}`;
+
+  function renderKept({ written, deleted, conflicts }) {
+    ended = state.run?.id;
+    const gone = new Set(deleted);
+    const named = (paths) => paths.map((path) => ({ path }));
+    const kept = named(written.filter((path) => !gone.has(path)));
+    const parts = deleted ? [kept.length > 0 && `${files(kept.length)} written`, gone.size > 0 && `${files(gone.size)} deleted`].filter(Boolean) : [`${files(written.length)} written or deleted`];
+    renderResult({
+      title: conflicts.length > 0 ? 'Only some of the changes are in your folder' : 'The changes are in your folder',
+      text: `${parts.join(' and ')} in your folder.${conflicts.length > 0 ? ` ${files(conflicts.length)} could not be kept. Those are listed first.` : ''}`,
+      lists: [
+        { title: 'Not kept', items: conflicts },
+        { title: deleted ? 'Written to your folder' : 'Written to or deleted from your folder', items: kept },
+        { title: 'Deleted from your folder', items: named(written.filter((path) => gone.has(path))) },
+      ],
+    });
+  }
+
+  /** A run that another tab, or an earlier visit, brought to its end. */
+  function renderEnded(run, problem) {
+    ended = run.id;
+    const kept = state.keeps.done || run.backupFolder;
+    renderResult({
+      title: 'This run is finished',
+      text: kept ? 'Files from it were kept before, perhaps in another tab. They stay in your folder.' : 'It was discarded before, perhaps in another tab. Nothing from it was kept.',
+      problem,
+    });
+  }
+
+  function renderKeepAtWork() {
+    renderResult({ title: 'Keeping the files', text: 'The app is writing the chosen files to your folder. Another tab may have started this.', button: 'Look again', action: () => refresh().catch(offline) });
+    lookAgainSoon();
+  }
+
+  let looking = false;
+  function lookAgainSoon() {
+    if (looking) return;
+    looking = true;
+    setTimeout(() => {
+      looking = false;
+      if (['result', 'run'].includes(view)) refresh().catch(offline);
+    }, 1000);
   }
 
   // --- What this computer can do -----------------------------------------------
@@ -270,6 +377,7 @@ function openPage() {
       show(`${name}-gap`, missing);
       if (!missing) $(`${name}-accept`).checked = false;
     }
+    $('process-limit').textContent = processLimitText(capabilities.controls.processes?.label);
     const noNetwork = capabilities.controls.networkOn?.label !== 'enforced' && capabilities.controls.networkOn?.label !== 'watched';
     const [off, on] = document.getElementsByName('network');
     on.disabled = noNetwork;
@@ -281,7 +389,7 @@ function openPage() {
     $('notes').replaceChildren(...capabilities.notes.map((note) => el('li', {}, note)));
   }
 
-  function limitRow({ name, control, title, unit, hint = '' }, { min, max }, value) {
+  function limitRow({ name, control, title, without, unit, hint = '' }, { min, max }, value) {
     return el('div', { className: 'control', 'data-control': control },
       el('div', { className: 'field' },
         el('label', { htmlFor: name }, title),
@@ -290,7 +398,8 @@ function openPage() {
           el('span', { id: `${name}-unit` }, unit)),
         el('p', { id: `${name}-error`, className: 'error' }),
         el('p', { id: `${name}-hint`, className: 'hint' }, `From ${number(min)} to ${number(max)}. ${hint}`),
-        el('label', { id: `${name}-gap`, hidden: true }, el('input', { id: `${name}-accept`, type: 'checkbox' }), 'Run without this limit')),
+        name === 'maxProcesses' ? el('p', { id: 'process-limit', className: 'hint' }) : undefined,
+        el('label', { id: `${name}-gap`, hidden: true }, el('input', { id: `${name}-accept`, type: 'checkbox' }), without)),
       el('p', { className: 'strength', id: `${name}-strength` }));
   }
 
@@ -309,6 +418,11 @@ function openPage() {
       result.textContent = error.message;
     }
     target.disabled = false;
+  });
+
+  // Enter on a tick box or a choice would send the whole form, which nobody expects.
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' && event.target.matches?.('input[type="checkbox"], input[type="radio"]')) event.preventDefault();
   });
 
   // --- Setting up a run ----------------------------------------------------------
@@ -385,6 +499,7 @@ function openPage() {
         acknowledged: LIMITS.filter(({ name }) => $(`${name}-accept`).checked).map(({ control }) => control),
       });
       dismissed = undefined;
+      ended = undefined;
       review = undefined;
       resetOutput(id);
       await refresh();
@@ -448,7 +563,7 @@ function openPage() {
 
   // --- Watching a run --------------------------------------------------------------------
 
-  let output; // { id, after, add(), usage }
+  let output; // { id, after, add(), usage, gaveUp }
 
   function resetOutput(id) {
     const fits = createOutputWindow();
@@ -465,9 +580,7 @@ function openPage() {
       node.append(text);
       return node;
     };
-    const place = (node, length) => {
-      box.append(node);
-      const { remove, dropped } = fits({ node, length });
+    const trim = ({ remove, dropped }) => {
       if (remove.length > 0) {
         if (!gap.isConnected) remove[0].node.before(gap);
         for (const item of remove) item.node.remove();
@@ -485,14 +598,20 @@ function openPage() {
       }
       pending = [];
       for (const { className, text } of pieces) {
-        // A line that arrives in parts stays one line. A finished block is not added to.
-        const unfinished = current?.className === className && !current.text.endsWith('\n');
-        if (unfinished) {
-          current.node.append(text);
-          current.text = text;
-        } else {
-          current = { className, text, node: block(className, text) };
-          place(current.node, text.length);
+        // A line that arrives in parts stays one line, up to a fixed length: without that end,
+        // output with no line breaks would be one block that can never be taken off the page.
+        const room = current?.className === className && !current.finished ? BLOCK_LENGTH - current.length : 0;
+        for (const [i, part] of cut(text, room > 1 ? room : BLOCK_LENGTH, BLOCK_LENGTH).entries()) {
+          if (i === 0 && room > 1) {
+            current.node.append(part);
+            current.length += part.length;
+            trim(fits.grow(part.length));
+          } else {
+            current = { className, length: part.length, node: block(className, part) };
+            box.append(current.node);
+            trim(fits.add({ node: current.node, length: part.length }));
+          }
+          current.finished = part.endsWith('\n');
         }
       }
       if (atEnd) box.scrollTop = box.scrollHeight;
@@ -523,55 +642,83 @@ function openPage() {
     }
   }
 
-  async function follow(id) {
-    if (following) return;
-    if (output?.id !== id) resetOutput(id);
-    const stop = new AbortController();
-    following = stop;
-    while (!stop.signal.aborted) {
-      let ended = false;
-      try {
-        const response = await request('GET', `/api/runs/${id}/events?after=${output.after}`, undefined, stop.signal);
-        show('connection', false);
-        let rest = '';
-        const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
-        for (;;) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          const lines = (rest + value).split('\n');
-          rest = lines.pop();
-          let changed = false;
-          for (const line of lines) {
-            const event = JSON.parse(line);
-            handleEvent(event);
-            changed ||= event.type === 'state';
-          }
-          if (changed) await refresh();
-        }
-        ended = true;
-      } catch (error) {
-        if (stop.signal.aborted) return;
-        if (error.status === 404) ended = true;
-        else {
-          offline(error);
-          await sleep(1000);
-        }
+  function stopFollowing() {
+    following?.stop.abort();
+    following = undefined;
+  }
+
+  /** Reads events until the stream ends. Throws when it breaks. */
+  async function readEvents(id, signal) {
+    const response = await request('GET', `/api/runs/${id}/events?after=${output.after}`, undefined, signal);
+    show('connection', false);
+    const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+    let rest = '';
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return;
+      const lines = (rest + value).split('\n');
+      rest = lines.pop();
+      let changed = false;
+      for (const line of lines) {
+        const event = JSON.parse(line);
+        handleEvent(event);
+        changed ||= event.type === 'state';
       }
-      if (ended) {
-        following = undefined;
-        await refresh().catch(offline);
-        return;
-      }
+      if (changed) await refresh();
     }
+  }
+
+  /** Shows the output of a run while it goes on. A broken stream is tried again a few times. */
+  async function follow(id) {
+    if (following?.id === id || output.gaveUp) return;
+    stopFollowing();
+    const me = { id, stop: new AbortController(), failures: 0 };
+    following = me;
+    for (;;) {
+      const { after } = output;
+      let problem;
+      try {
+        await readEvents(id, me.stop.signal);
+      } catch (error) {
+        // The browser's own words for a broken stream help nobody.
+        problem = error instanceof ApiError ? error : new Error('The connection was cut off.');
+      }
+      if (following !== me) return;
+      if (output.after > after) me.failures = 0;
+      try {
+        await refresh();
+      } catch (error) {
+        problem ??= error;
+      }
+      if (following !== me) return;
+      const goesOn = state.run?.id === id && ACTIVE.includes(state.run.state);
+      if (problem?.status === 404 || (!problem && !goesOn)) break;
+      if (me.failures === RETRY_PAUSES.length) {
+        output.gaveUp = true;
+        problem ??= new Error('The output ended too early.');
+      }
+      if (problem) offline(problem);
+      if (output.gaveUp) break;
+      await sleep(RETRY_PAUSES[me.failures] * 1000);
+      me.failures += 1;
+      if (following !== me) return;
+    }
+    following = undefined;
   }
 
   function offline(error) {
     if (view === 'signin') return;
-    $('connection').textContent = error.code === 'offline'
-      ? 'The app does not answer. Look at the terminal where you started it. This page keeps trying during a run.'
-      : `Something went wrong. ${error.message}`;
+    const next = output?.gaveUp ? 'This page has stopped trying. The run may still be going on.' : following?.failures !== undefined ? 'This page keeps trying for a while.' : '';
+    const what = error.code === 'offline' ? 'The app does not answer. Look at the terminal where you started it.' : `This page could not follow what happens. ${error.message}`;
+    $('connection-text').textContent = `${what} ${next}`;
     show('connection', true);
   }
+
+  $('connection-retry').onclick = () => {
+    if (output) output.gaveUp = false;
+    stopFollowing();
+    refresh().catch(offline);
+  };
 
   function renderUsage() {
     if (view !== 'run' || !state.run) return;
@@ -603,7 +750,7 @@ function openPage() {
     show('stop', !['sealing', 'discarding'].includes(run.state));
     go('run', STATE_WORDS[run.state]);
     renderUsage();
-    if (run.state === 'discarding') setTimeout(() => refresh().catch(offline), 1000);
+    if (run.state === 'discarding') lookAgainSoon();
     else follow(run.id);
   }
 
@@ -619,10 +766,15 @@ function openPage() {
 
   // --- Reviewing the changes ------------------------------------------------------------------
 
-  function renderReview(run) {
+  function renderReview(run, problem) {
     go('review');
-    if (review?.id === run.id) return;
-    review = { id: run.id, sealId: run.sealId, ending: run.ending, github: run.request.source.kind === 'github', next: 0, shown: 0, ticked: new Set(), lists: { risky: 0, plain: 0, fixed: 0 } };
+    if (review?.id === run.id && review.sealId === run.sealId) {
+      if (problem) $('keep-error').textContent = problem.message;
+      return;
+    }
+    // The ticks were for other files, so none of them is carried over or guessed again.
+    const changed = review?.id === run.id;
+    review = { changed, id: run.id, sealId: run.sealId, ending: run.ending, github: run.request.source.kind === 'github', next: 0, shown: 0, ticked: new Set(), lists: { risky: 0, plain: 0, fixed: 0 } };
     for (const id of ['risky', 'plain', 'fixed']) {
       $(`${id}-files`).replaceChildren();
       show(`${id}-block`, false);
@@ -631,6 +783,8 @@ function openPage() {
       ? ` It reported a problem (exit code ${run.exitCode}).` : '';
     $('review-ending').textContent = (ENDING_WORDS[run.ending] ?? 'The run has ended.') + exit;
     $('review-cut').textContent = 'The run was cut off, so files may be incomplete. Nothing is ticked.';
+    show('review-changed', changed);
+    if (changed) $('review-title').focus();
     show('review-cut', run.ending !== 'exited' && Boolean(run.sealId));
     // Without a seal there is nothing that could be kept.
     $('review-problem').textContent = `${run.problem ?? (run.sealId ? '' : 'The changes could not be collected.')}${run.sealId ? '' : ' You can only discard this run.'}`;
@@ -642,13 +796,15 @@ function openPage() {
     show('no-changes', false);
     show('more-block', false);
     clearErrors($('keep-form'));
+    if (problem && !changed) $('keep-error').textContent = problem.message;
     $('review-output').replaceChildren($('output'));
 
     const left = [...run.heldBack.map((path) => ({ path, reason: 'Git history, or probably a secret.' })), ...run.skipped];
     show('left-out', left.length > 0);
     $('left-out').querySelector('summary').textContent = `Left out of the copy (${number(left.length)})`;
     $('left-out').querySelector('ul').replaceChildren(...left.map(({ path, reason }) => el('li', {}, el('span', { className: 'path' }, path), ` – ${reason}`)));
-    if (!output || output.id !== run.id || output.after === 0) follow(run.id).catch(offline);
+    if (output?.id !== run.id) resetOutput(run.id);
+    if (output.after === 0) follow(run.id);
     countTicked();
     if (run.sealId) loadChanges();
   }
@@ -663,13 +819,15 @@ function openPage() {
         const page = await get(`/api/runs/${current.id}/changes?cursor=${current.next}`);
         if (review !== current) return;
         if (page.sealId !== current.sealId) {
-          reloadReview();
-          return;
+          await refresh();
+          if (review !== current) return;
+          throw new Error('The files changed, and the app does not know the new list yet. Reload this page.');
         }
         changes.push(...page.changes);
         current.next = page.next;
       }
     } catch (error) {
+      if (review !== current) return;
       $('keep-error').textContent = error.message;
     }
     addChanges(changes); // together, because every addition lays out the whole page again
@@ -683,16 +841,11 @@ function openPage() {
 
   $('more').onclick = loadChanges;
 
-  function reloadReview() {
-    review = undefined;
-    refresh().catch(offline);
-  }
-
   function addChanges(changes) {
     const rows = { risky: [], plain: [], fixed: [] };
     for (const change of changes) {
       const group = groupOf(change);
-      if (startsTicked(change, review.ending)) review.ticked.add(change.n);
+      if (!review.changed && startsTicked(change, review.ending)) review.ticked.add(change.n);
       rows[group].push(fileRow(change, group));
     }
     review.shown += changes.length;
@@ -722,19 +875,24 @@ function openPage() {
     const more = el('button', { type: 'button', className: 'link', 'aria-expanded': 'false' }, 'Show content', el('span', { className: 'unseen' }, ` of ${change.path}`));
     const row = el('div', { className: 'file' }, first, more, about);
     let diff;
+    let loaded = false;
     more.onclick = async () => {
-      if (!diff) {
-        diff = el('div', { className: 'diff', hidden: true });
-        row.append(diff);
+      const opens = !loaded || diff.hidden;
+      if (!loaded) {
+        const box = el('div', { className: 'diff' });
         try {
-          diff.append(...diffRows(await get(`/api/runs/${review.id}/changes/${change.n}`)));
+          box.append(...diffRows(await get(`/api/runs/${review.id}/changes/${change.n}`)));
+          loaded = true;
         } catch (error) {
-          diff.append(el('p', { className: 'error' }, error.message));
+          box.append(el('p', { className: 'error' }, error.message));
         }
+        diff?.remove();
+        diff = box;
+        row.append(diff);
       }
-      diff.hidden = !diff.hidden;
-      more.setAttribute('aria-expanded', String(!diff.hidden));
-      more.firstChild.textContent = diff.hidden ? 'Show content' : 'Hide content';
+      diff.hidden = !opens;
+      more.setAttribute('aria-expanded', String(opens));
+      more.firstChild.textContent = !loaded ? 'Try again to show content' : opens ? 'Hide content' : 'Show content';
     };
     return el('li', {}, row);
   }
@@ -796,38 +954,57 @@ function openPage() {
 
   async function keep(body, button, errorBox) {
     button.disabled = true;
+    busy = true;
+    interruption = undefined;
     try {
-      const { written } = await post(`/api/runs/${state.run.id}/keep`, body);
-      dismissed = state.run.id;
-      renderResult('The files are in your folder', `${number(written.length)} ${written.length === 1 ? 'file was' : 'files were'} written. The copy in the sandbox is no longer needed.`, written, 'Set up another run');
+      const result = await post(`/api/runs/${state.run.id}/keep`, body);
+      state = await get('/api/state').catch(() => state); // knows where the originals are
+      renderKept(result);
     } catch (error) {
-      if (error.code === 'wrong-seal') {
-        reloadReview();
-        return;
-      }
+      busy = false;
+      if (view === 'signin') return;
       showError(error, errorBox);
       if (error.conflicts?.length > 0) {
         errorBox.append(el('ul', {}, ...error.conflicts.map(({ path, reason }) => el('li', {}, el('span', { className: 'path' }, path), ` – ${reason}`))));
       }
+      // Only these two mean that nothing happened. After anything else, ask what the state is now.
+      if (error.status !== 400 && error.code !== 'conflict') await refresh(error).catch(offline);
     } finally {
+      busy = false;
       button.disabled = false;
     }
   }
 
-  function renderInterruptedKeep() {
-    renderResult('Keeping files was interrupted', 'Some of the files you chose may not be in your folder yet. The app can finish the rest. It skips files that are already there.', [], 'Finish',
-      () => keep({ sealId: state.run.sealId, changes: [] }, $('again'), $('result-error')));
+  let interruption; // why Keep stopped; a later look at the same state must not wipe it
+  function renderInterruptedKeep(problem) {
+    interruption = problem ?? interruption;
+    renderResult({
+      title: 'Keeping files was interrupted',
+      text: 'Some of the files you chose may already be in your folder. The app can finish the rest. It skips files that are already there.',
+      problem: interruption,
+      button: 'Finish',
+      action: () => keep({ sealId: state.run.sealId, changes: [] }, $('again'), $('result-error')),
+    });
   }
 
   $('discard').onclick = () => $('confirm').showModal();
   $('confirm-cancel').onclick = () => $('confirm').close();
   $('confirm-discard').onclick = async () => {
     $('confirm').close();
+    busy = true;
     try {
-      await post(`/api/runs/${state.run.id}/discard`);
-      renderResult('Everything was discarded', 'The copy is deleted. Your own folder is as it was.', [], 'Set up another run');
+      const { kept } = await post(`/api/runs/${state.run.id}/discard`);
+      const { github } = review;
+      state = await get('/api/state').catch(() => state);
+      ended = state.run?.id;
+      const untouched = github ? 'Nothing from it was saved.' : 'Your own folder is as it was.';
+      renderResult(kept
+        ? { title: 'The copy is deleted', text: 'Files from this run were kept before, perhaps in another tab. The kept files stay in your folder.' }
+        : { title: 'Everything was discarded', text: `The copy is deleted. ${untouched}` });
+      busy = false;
     } catch (error) {
-      $('keep-error').textContent = error.message;
+      busy = false;
+      await refresh(error).catch(offline);
     }
   };
 
@@ -843,7 +1020,7 @@ function openPage() {
         const { token } = await post('/api/session', { code: $('code').value });
         sessionStorage.setItem('token', token);
         $('code').value = '';
-        await refresh();
+        await load();
       } catch (error) {
         // Someone else may have guessed in the same second.
         if (error.status === 429 && tries < 5) {
@@ -858,6 +1035,22 @@ function openPage() {
     button.disabled = false;
   };
 
-  if (sessionStorage.getItem('token')) refresh().catch((error) => { if (view !== 'signin') { signOut(); $('code-error').textContent = error.message; } });
+  /** A failed load keeps the user signed in: the token is still good, and the code is used up. */
+  async function load() {
+    try {
+      await refresh();
+    } catch (error) {
+      if (view !== 'signin' || sessionStorage.getItem('token')) {
+        renderResult({ title: 'This page could not load', text: error.message, button: 'Try again', action: load });
+      }
+    }
+  }
+
+  // Another tab may have finished this run in the meantime.
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && view === 'review') refresh().catch(offline);
+  });
+
+  if (sessionStorage.getItem('token')) load();
   else signOut();
 }
