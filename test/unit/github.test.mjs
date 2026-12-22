@@ -226,6 +226,11 @@ test('a caller can stop it, and gets its own reason back', async () => {
 
   asked = [];
   await assert.rejects(download({ signal: AbortSignal.abort(reason) }), reason);
+  // While the file is being opened, before the first request.
+  const early = new AbortController();
+  const waiting = download({ signal: early.signal, fetch: () => assert.fail('nothing may be downloaded') });
+  early.abort(reason);
+  await assert.rejects(waiting, reason);
   assert.deepEqual(asked, []);
   assert.equal(fs.existsSync(file), false);
 });

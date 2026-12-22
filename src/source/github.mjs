@@ -101,6 +101,8 @@ export async function downloadSnapshot({ owner, repo }, file, { signal, onProgre
   let bytes = 0;
   let complete = false;
   try {
+    if (signal?.aborted) onAbort(); // it was aborted while the file was being opened
+    stop.signal.throwIfAborted();
     const tooLarge = () => new AppError('too-large', 'The project is larger than 500 MB, so it was not downloaded.');
     const address = `https://codeload.github.com/${project.owner}/${project.repo}/tar.gz/HEAD`;
     const response = await open(address, `${project.owner}/${project.repo}`, stop.signal, fetch);
