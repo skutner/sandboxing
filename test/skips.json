@@ -136,6 +136,20 @@
     ],
     "test/unit/engine.test.mjs": [
       "a folder counts as owned by root only when every folder above it is, too"
+    ],
+    "test/unit/store.test.mjs": [
+      "a link in place of the lock file is refused"
+    ],
+    "test/unit/manager.test.mjs": [
+      "a shared folder with a socket in it is refused, also when the socket appears later",
+      "when the marker cannot be saved, nothing starts",
+      "changes that could not be collected are collected after a restart"
+    ],
+    "test/sandbox/swap.test.mjs": [
+      "the program cannot replace them, and could if the box were not locked"
+    ],
+    "test/sandbox/lifecycle.test.mjs": [
+      "the app itself: signs in, runs, stops cleanly with Ctrl+C, and shows the run at the next start"
     ]
   }
 }
