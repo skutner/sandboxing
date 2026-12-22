@@ -24,7 +24,7 @@ import { visible } from '../text.mjs';
 import { copyIn, readBaseline } from '../workspace/copy-in.mjs';
 import { diffOf } from '../workspace/diff.mjs';
 import { startDiskWatch } from '../workspace/disk.mjs';
-import { explain, lstatOrNull, readJson } from '../workspace/files.mjs';
+import { explain, hasOriginals, lstatOrNull, readJournal, readJson } from '../workspace/files.mjs';
 import { endKeep, finishKeep, isDestinationGone, keep } from '../workspace/keep.mjs';
 import { seal } from '../workspace/seal.mjs';
 import { checkIdentities, createRunFolders, installTools, lockBox, openStateRoot, removeCopies, removeRun } from '../workspace/state-root.mjs';
@@ -89,9 +89,6 @@ const nothingWorks = (error) => ({
   npmAvailable: false,
   computer: { platform: process.platform, engine: 'MXC', engineVersion: '' },
 });
-
-/** True when `backup` holds something. When it cannot be opened, it may hold the only copy of a file. */
-const hasOriginals = ({ backup }) => fs.promises.readdir(backup).then((names) => names.length > 0, (error) => error.code !== 'ENOENT');
 
 /**
  * Reads what extract.mjs reported. The archive was hostile and may have taken over the script,
@@ -174,7 +171,7 @@ export async function openManager({
       watch: undefined,
       seal: undefined,
       keeping: undefined,
-      unfinished: undefined, // what the journal of an interrupted Keep says: { destination, isNew, hasBackup }
+      unfinished: undefined, // what is known of an interrupted Keep: { destination, isNew, hasBackup, problem }
       discarding: undefined,
       unknown: undefined, // 'damaged' or 'unreadable' when the record tells nothing
     };
@@ -203,6 +200,7 @@ export async function openManager({
   /** What went wrong, in one text. The phase tells whether the main command was ever started. */
   function problemIn({ state, stuck, sealProblem, problem, request, phase, ending }) {
     if (state === 'stuck') return stuck ?? UNCONFIRMED;
+    if (state === 'failed') return problem;
     const missing = ['review', 'keeping', 'done'].includes(state) && request.install !== undefined && phase === 'install'
       && ending !== 'install-failed'; // those words say it already
     return [sealProblem ?? problem, missing && MAIN_MISSING].filter(Boolean).join(' ') || undefined;
@@ -211,11 +209,15 @@ export async function openManager({
   function viewOf({ data, paths, keeping, unfinished, unknown }) {
     const { id, state, ending, exitCode, request, startedAt, skipped, unread = [], heldBack, sealId, counts } = data;
     // Asked anew each time: the folder can come back, and then the Keep can be finished.
-    const gone = state === 'keeping' && !keeping && unfinished !== undefined && isDestinationGone(unfinished);
-    const hasBackup = state === 'done' ? data.hasBackup : gone && unfinished.hasBackup;
+    const interrupted = state === 'keeping' && !keeping ? unfinished : undefined;
+    const gone = interrupted?.destination !== undefined && isDestinationGone(interrupted);
+    const hasBackup = state === 'done' ? data.hasBackup : (gone || interrupted?.problem !== undefined) && interrupted.hasBackup;
     return {
-      id, state, ending, exitCode, request, startedAt, skipped: [...skipped, ...unread], heldBack, sealId, counts, problem: problemIn(data),
+      id, state, ending, exitCode, request, startedAt, skipped: [...skipped, ...unread], heldBack, sealId, counts, problem: interrupted?.problem ?? problemIn(data),
       ...(hasBackup && { backupFolder: paths.backup }),
+      ...((interrupted || state === 'done') && data.journal && { journal: data.journal }),
+      ...(state === 'done' && data.hasCopy && { copyFolder: path.join(paths.sealed, 'work') }),
+      ...(state === 'failed' && { failure: data.failure }),
       ...((gone || data.destinationGone) && { destinationGone: data.destinationGone ?? unfinished.destination }),
       ...(state === 'stuck' && { canRetry: unknown !== 'damaged' }),
       ...(state === 'review' && !sealId && { canRetry: data.canCollect === true }),
@@ -447,9 +449,9 @@ export async function openManager({
     const problem = run.data.problem ?? why ?? 'The program did not start.';
     try {
       await run.record.remove();
-      show(run, 'failed', { problem });
+      show(run, 'failed', { failure: 'start', problem });
     } catch (error) {
-      await enter(run, 'failed', { problem: `${problem} ${problemOf(error)}` });
+      await enter(run, 'failed', { failure: 'start', problem: `${problem} ${problemOf(error)}` });
     }
   }
 
@@ -476,7 +478,7 @@ export async function openManager({
       } catch (error) {
         // Whatever took the folder's place did not come from this run. It is not deleted here,
         // because on Windows an ordinary program can replace its own folder.
-        await enter(run, 'failed', { problem: `${problemOf(error)} What is left is in ${visible(paths.run)} until you start another run.` });
+        await enter(run, 'failed', { failure: 'review', problem: `${problemOf(error)} What is left is in ${visible(paths.run)} until you start another run.` });
         return;
       }
     }
@@ -595,38 +597,79 @@ export async function openManager({
 
   /** Deletes a run. The state is on disk first, so an interrupted deletion goes on at the next start. */
   async function deleteRun(run) {
+    const before = run.data.state;
     show(run, 'discarding');
-    if ((await stateAfterKeep(run)) === 'keeping') {
+    if ((await stateAfterKeep(run)) !== 'review') {
       // `backup` can hold the only copy of the user's files.
       await enter(run, 'keeping');
-      throw busy('Files from this run are not completely kept yet. Finish that first.');
+      throw busy('Keeping files from this run was interrupted, so it cannot be discarded.');
     }
-    await run.record.save().catch(() => {});
+    if (before !== 'discarding') { // otherwise it is on disk already
+      try {
+        await run.record.save();
+      } catch (error) {
+        // After a crash, half of the files would look like the result of the run.
+        await enter(run, before);
+        throw explain(error);
+      }
+    }
     try {
       await run.record.remove();
     } catch (error) {
-      show(run, 'failed', { problem: problemOf(error) }); // not saved: the next start tries again
+      show(run, 'failed', { failure: 'discard', problem: problemOf(error) }); // not saved: the next start tries again
       throw explain(error);
     }
     show(run, 'done', { sealId: undefined });
   }
 
+  /** What the user must know when the journal of an interrupted Keep tells nothing. */
+  function lostJournal({ paths }, error, hasBackup) {
+    const [journal, backup] = [paths.journal, paths.backup].map((name) => visible(name));
+    const originals = hasBackup
+      ? `This folder can hold the only copy of files that it replaced or deleted: ${backup}. The app deletes it 7 days after this run is closed.`
+      : `There are no saved originals in ${backup}.`;
+    return error
+      ? `The app cannot read its notes about this, so it does not know which of the chosen files are in your folder. ${problemOf(error)} Make sure that you can read this file, then try again: ${journal}. If that is not possible, delete only this file, then try again. ${originals}`
+      : `The app's notes about this are damaged or missing, so it cannot finish, and it does not know which of the chosen files are in your folder. ${originals}`;
+  }
+
   /** Where the journal of Keep says that the run is. */
   async function stateAfterKeep(run) {
-    const { paths } = run;
-    const journal = await readJson(paths.journal).catch(() => ({})); // damaged: Finish will say so
+    const { paths, data } = run;
+    const hasBackup = await hasOriginals(paths);
+    let journal;
+    let unreadable;
+    try {
+      journal = await readJournal(paths);
+    } catch (error) {
+      if (!(error instanceof AppError)) unreadable = error;
+    }
+    // Keep never leaves originals without a journal, so that one was lost.
+    if (journal === null && hasBackup) journal = undefined;
     run.unfinished = undefined;
+    data.journal = journal === undefined ? (unreadable ? 'unreadable' : 'damaged') : journal?.unknown && 'damaged';
     if (journal === null) return 'review'; // nothing was written
-    if (journal.state === 'done') return 'done';
-    const { destination, isNew } = journal;
-    if (typeof destination === 'string') run.unfinished = { destination, isNew, hasBackup: await hasOriginals(paths) };
+    if (journal?.state === 'done') return 'done';
+    run.unfinished = journal
+      ? { destination: journal.destination, isNew: journal.isNew, hasBackup }
+      : { hasBackup, problem: lostJournal(run, unreadable, hasBackup) };
     return 'keeping';
+  }
+
+  /** The Keep is over. `conflicts` holds what could not be written, and is undefined when that is not known. */
+  async function concludeKeep(run, conflicts) {
+    const { paths, data } = run;
+    // Nothing can be kept from this run any more. What could not be written stays with the
+    // backups, and so does a copy that resists: the changes themselves are kept.
+    const hasCopy = conflicts?.length > 0 && (await lstatOrNull(path.join(paths.sealed, 'work')).catch(() => null)) !== null;
+    await enter(run, 'done', { finishedAt: now(), hasBackup: await hasOriginals(paths), hasCopy });
+    if (data.hasBackup) listBackup(run);
+    if (conflicts?.length === 0) track(removeCopies(paths)).catch(() => {});
   }
 
   /** Does something with a Keep, and then takes the state of the run from the journal. */
   async function writeChanges(run, work) {
-    const { paths, data } = run;
-    const before = data.state;
+    const before = run.data.state;
     if (before === 'review') await enter(run, 'keeping');
     let result;
     try {
@@ -636,11 +679,7 @@ export async function openManager({
       if (before !== 'done') {
         const state = await stateAfterKeep(run);
         if (state === 'done') {
-          await enter(run, 'done', { finishedAt: now(), hasBackup: await hasOriginals(paths) });
-          if (data.hasBackup) listBackup(run);
-          // Nothing can be kept from this run any more. What could not be written stays with the
-          // backups, and so does a copy that resists: the changes themselves are kept.
-          if (result?.conflicts.length === 0) track(removeCopies(paths)).catch(() => {});
+          await concludeKeep(run, result?.conflicts);
         } else if (state === 'review' && before === 'keeping') {
           await finish(run); // after a restart only the seal on disk has the list of changes
         } else {
@@ -725,15 +764,23 @@ export async function openManager({
     Object.assign(run, { data, record: createRecord(paths, data), unknown: undefined });
     if (data.state === 'done') {
       if (await hasOriginals(paths)) listBackup(run);
+      const journal = await readJournal(paths).catch(() => null);
+      // The deletion of the copies was cut off or failed. After a conflict they stay on purpose.
+      if (journal?.state === 'done' && journal.result.conflicts.length === 0) track(removeCopies(paths)).catch(() => {});
       return null;
     }
     if (data.state === 'failed') {
       show(run, 'failed');
       return run;
     }
-    if (data.state === 'discarding') return deleteRun(run).then(() => null, () => run);
-    if (data.state === 'review' || data.state === 'keeping') {
-      if ((await stateAfterKeep(run)) !== 'review') {
+    if (['review', 'keeping', 'discarding'].includes(data.state)) {
+      const state = await stateAfterKeep(run);
+      if (state === 'done' && data.journal) { // it was closed with a damaged journal, and only the record was not saved
+        await concludeKeep(run);
+        return null;
+      }
+      if (data.state === 'discarding') return deleteRun(run).then(() => null, () => run);
+      if (state !== 'review') {
         // The journal has everything that Finish needs, and Finish shows what was written.
         run.seal = await readJson(paths.seal).catch(() => undefined);
         await enter(run, 'keeping');
@@ -838,7 +885,7 @@ export async function openManager({
         if ((await track(recover(id, run))) === null) show(run, 'done');
         return;
       }
-      run.data.asked ??= 'stopped';
+      // `asked` stays as it is: the command itself had ended before, and this ends only what it left.
       enter(run, 'stopping', { stuck: undefined });
       track(finish(run));
     },

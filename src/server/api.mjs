@@ -196,7 +196,7 @@ export function createApi({ manager }) {
       if (written.length > 0) kept.add(id);
       else if (conflicts.length > 0 && manager.state().run?.state === 'review') {
         // Only then is the folder as it was. After a crash a file can have been changed before.
-        throw new AppError('conflict', 'Nothing was written, because some files are in the way or have changed.', { conflicts });
+        throw new AppError('conflict', 'Nothing was written, because some of the files could not be kept.', { conflicts });
       }
       return { written, deleted: deleted && written.filter((name) => deleted.has(name)), conflicts };
     } finally {

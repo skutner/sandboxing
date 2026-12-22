@@ -74,7 +74,7 @@ export async function writeJson(file, value) {
   await syncFolder(path.dirname(file));
 }
 
-/** @returns {Promise<any>} null when the file does not exist */
+/** @returns {Promise<any>} null only when the file does not exist */
 export async function readJson(file) {
   let text;
   try {
@@ -83,12 +83,49 @@ export async function readJson(file) {
     if (error.code === 'ENOENT') return null;
     throw error;
   }
+  let cause;
   try {
-    return JSON.parse(text);
-  } catch (cause) {
-    throw new AppError('failed', `A saved state file is damaged: ${path.basename(file)}.`, { cause });
+    const value = JSON.parse(text);
+    if (value !== null) return value; // the text "null" would look like a file that is not there
+  } catch (error) {
+    cause = error;
   }
+  throw new AppError('failed', `A saved state file is damaged: ${path.basename(file)}.`, { cause });
 }
+
+const isHash = (value) => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
+const isList = (value, isItem) => Array.isArray(value) && value.every(isItem);
+
+/** True when Finish can work with a step. A bad one would stop every Finish at the same place. */
+function isStep(step) {
+  try {
+    inside('', step.path);
+  } catch {
+    return false;
+  }
+  const { n, action, hash, before, temp } = step;
+  return Number.isSafeInteger(n) && /^\.sandboxing-[0-9a-f]{16}-\d+$/.test(temp) && (before === null || isHash(before))
+    && (action === 'write' ? isHash(hash) : action === 'delete' && before !== null);
+}
+
+/**
+ * What Keep noted about its work in `keep.json`, or null when there is no such file. Throws when
+ * nobody can tell what Keep did: an AppError when the journal is damaged, and the error of the file
+ * system when it only could not be read, because then it may be fine.
+ */
+export async function readJournal(paths) {
+  const journal = await readJson(paths.journal);
+  if (journal === null) return null;
+  const { state, destination, steps, result } = journal;
+  const good = state === 'done'
+    ? isList(result?.written, (name) => typeof name === 'string') && isList(result.conflicts, (entry) => typeof entry?.path === 'string')
+    : state === 'working' && typeof destination === 'string' && path.isAbsolute(destination) && isList(steps, isStep) && steps.length > 0;
+  if (!good) throw new AppError('failed', 'The app\'s notes about keeping these files are damaged.');
+  return journal;
+}
+
+/** True when `backup` holds something. When it cannot be opened, it may hold the only copy of a file. */
+export const hasOriginals = ({ backup }) => fs.readdir(backup).then((names) => names.length > 0, (error) => error.code !== 'ENOENT');
 
 /** Makes finished renames survive a power cut. Windows has no such call. */
 export async function syncFolder(folder) {

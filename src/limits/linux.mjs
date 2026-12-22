@@ -46,11 +46,18 @@ export function scopeCommand(scope, limits, command) {
 
 const hasSwap = () => (readText('/proc/swaps')?.trim().split('\n').length ?? 2) > 1; // the first line is a heading
 
-/** Reads the limits of this process's own scope. The runner calls it before the command starts. */
-export function applyInRunner(scope) {
-  const group = readText('/proc/self/cgroup')?.split('\n').find((line) => line.startsWith('0::'))?.slice(3);
+/** A computer without a controller has no number for it. Then nothing is reported, not even a zero. */
+const measured = (numbers) => Object.fromEntries(Object.entries(numbers).filter(([, value]) => Number.isFinite(value)));
+const toMb = (text) => Math.round(Number(text) / 1048576);
+
+/**
+ * Reads the limits of this process's own scope. The runner calls it before the command starts.
+ * @param {(file: string) => string | undefined} [readFile] tests make their own
+ */
+export function applyInRunner(scope, readFile = readText) {
+  const group = readFile('/proc/self/cgroup')?.split('\n').find((line) => line.startsWith('0::'))?.slice(3);
   if (!group?.endsWith(`/${scope}.scope`)) throw new EngineError('refused', 'The limits of this run were not applied.');
-  const read = (file) => readText(`${GROUPS}${group}/${file}`);
+  const read = (file) => readFile(`${GROUPS}${group}/${file}`);
   const count = (file, name) => Number(read(file)?.match(new RegExp(`^${name} (\\d+)$`, 'm'))?.[1] ?? 0);
   return {
     readBack() {
@@ -68,9 +75,9 @@ export function applyInRunner(scope) {
     failed: new Promise(() => {}),
     usage() {
       const stoppedFor = count('memory.events', 'oom_kill') > 0 ? 'memory' : count('pids.events', 'max') > 0 ? 'processes' : null;
-      return { stoppedFor, peakMemoryMb: Math.round(Number(read('memory.peak') ?? 0) / 1048576), peakProcesses: Number(read('pids.peak') ?? 0) || undefined };
+      return { stoppedFor, ...measured({ peakMemoryMb: toMb(read('memory.peak')), peakProcesses: Number(read('pids.peak')) }) };
     },
-    current: () => ({ memoryMb: Math.round(Number(read('memory.current')) / 1048576), processes: Number(read('pids.current')) }),
+    current: () => measured({ memoryMb: toMb(read('memory.current')), processes: Number(read('pids.current')) }),
     async finish() { return this.usage(); },
   };
 }

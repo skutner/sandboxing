@@ -29,8 +29,8 @@ const ENDING_WORDS = {
   interrupted: 'The app was closed during the run.',
 };
 
-/** States in which the output can still grow. */
-const ACTIVE = ['preparing', 'installing', 'running', 'stopping', 'sealing', 'stuck'];
+/** States in which the output can still grow. The same list as in contracts.mjs, which a browser cannot load. */
+export const ACTIVE = ['preparing', 'installing', 'running', 'stopping', 'sealing', 'stuck'];
 
 const STATE_WORDS = {
   preparing: 'Copying the project',
@@ -41,6 +41,14 @@ const STATE_WORDS = {
   stuck: 'The run could not be stopped',
   discarding: 'Deleting the copy',
 };
+
+const FAILURE_TITLES = {
+  start: 'The run did not start',
+  review: 'The changes cannot be reviewed',
+  discard: 'The copy could not be deleted completely',
+};
+
+const NOBODY_KNOWS = 'The app does not know which of the chosen files are in your folder. A file there whose name starts with “.sandboxing-” is an unfinished copy. You can delete it.';
 
 const KIND_WORDS = { added: 'new', changed: 'changed', deleted: 'deleted', unchanged: 'not changed' };
 
@@ -61,6 +69,9 @@ export function processLimitText(label) {
   if (label === 'watched') return 'The run stops at the limit.';
   return label === 'enforced' ? 'At the limit no more can start, but the run goes on.' : '';
 }
+
+/** How many changes there are in all, also those that the page has not loaded. */
+const countAll = (run) => Object.values(run?.counts ?? {}).reduce((sum, count) => sum + count, 0);
 
 /** Three or more neighbours become one [from, to] pair, so that a large choice stays a small request. */
 export function toRanges(numbers) {
@@ -237,7 +248,7 @@ export function openPage({ document, fetch, sessionStorage, navigator, scrollTo,
     fillCapabilities();
     fillBackups();
     if (run && run.id !== dismissed) {
-      if (['preparing', 'installing', 'running', 'stopping', 'sealing', 'stuck', 'discarding'].includes(run.state)) {
+      if (ACTIVE.includes(run.state) || run.state === 'discarding') {
         renderRun(run);
         return;
       }
@@ -251,7 +262,7 @@ export function openPage({ document, fetch, sessionStorage, navigator, scrollTo,
         return;
       }
       if (run.state === 'failed') {
-        renderResult({ title: 'The run did not start', text: run.problem ?? 'There is nothing to review.' });
+        renderResult({ title: FAILURE_TITLES[run.failure] ?? 'There is nothing to review', text: run.problem ?? 'There is nothing to review.' });
         return;
       }
       if (run.state === 'done' && (review?.id === run.id || run.backupFolder || view === 'result')) {
@@ -262,18 +273,24 @@ export function openPage({ document, fetch, sessionStorage, navigator, scrollTo,
     go(capabilities.canRun ? 'setup' : 'blocked');
   }
 
-  /** `lists` holds { title, items } with items of { path, reason }. */
-  function renderResult({ title, text, lists = [], problem, button = 'Set up another run', action = startAgain }) {
+  /** `lists` holds { title, items } with items of { path, reason }, and `rest` says what was not ticked. */
+  function renderResult({ title, text, rest = '', lists = [], problem, button = 'Set up another run', action = startAgain }) {
     $('result-text').textContent = text;
+    $('result-rest').textContent = rest;
+    show('result-rest', rest !== '');
     $('result-lists').replaceChildren(...lists.filter(({ items }) => items.length > 0).flatMap(({ title: name, items }) => [
       el('h2', {}, `${name} (${number(items.length)})`),
       el('ul', {},
         ...items.slice(0, NAMES_IN_RESULT).map(({ path, reason }) => el('li', {}, el('span', { className: 'path' }, path), reason ? ` – ${reason}` : undefined)),
         items.length > NAMES_IN_RESULT ? el('li', {}, `and ${number(items.length - NAMES_IN_RESULT)} more`) : undefined),
     ]));
-    const backup = state?.run?.state === 'done' && state.run.backupFolder;
-    show('result-backup', Boolean(backup));
-    $('result-backup').replaceChildren(...(backup ? ['The originals of the files that were replaced or deleted stay here for 7 days: ', el('span', { className: 'path' }, backup)] : []));
+    const place = (id, words, folder) => {
+      const there = state?.run?.state === 'done' && Boolean(folder);
+      show(id, there);
+      $(id).replaceChildren(...(there ? [words, el('span', { className: 'path' }, folder)] : []));
+    };
+    place('result-backup', 'The originals of the files that were replaced or deleted stay here for 7 days: ', state?.run?.backupFolder);
+    place('result-copy', 'The copy of the project stays here for 7 days, with the files as the run left them: ', state?.run?.copyFolder);
     $('result-error').textContent = problem?.message ?? '';
     $('again').textContent = button;
     $('again').onclick = action;
@@ -288,15 +305,34 @@ export function openPage({ document, fetch, sessionStorage, navigator, scrollTo,
 
   const files = (count) => `${number(count)} ${count === 1 ? 'file' : 'files'}`;
 
+  /**
+   * What happens to the changes that are not ticked. `words` get the verb and the pronoun. For a
+   * GitHub project they are whole files, also files that the run did not change.
+   */
+  function untickedText(run, count, words) {
+    if (count <= 0) return '';
+    const one = count === 1;
+    const what = run.request.source.kind === 'github' ? files(count) : `${number(count)} ${one ? 'change' : 'changes'}`;
+    return `${what} ${words(one)}`;
+  }
+
   function renderKept({ written, deleted, conflicts }) {
     ended = state.run?.id;
+    if (state.run?.journal === 'damaged') { // another tab closed it
+      renderEnded(state.run);
+      return;
+    }
     const gone = new Set(deleted);
+    const rest = untickedText(state.run, countAll(state.run) - written.length - conflicts.length, (one) => (conflicts.length > 0
+      ? `${one ? 'was' : 'were'} not ticked, so ${one ? 'it was' : 'they were'} not kept.` // then the copy stays
+      : `${one ? 'was' : 'were'} not ticked. ${one ? 'It is' : 'They are'} deleted with the copy.`));
     const named = (paths) => paths.map((path) => ({ path }));
     const kept = named(written.filter((path) => !gone.has(path)));
     if (written.length === 0) {
       renderResult({
         title: 'The changes could not be completed',
-        text: 'The app was interrupted after it had begun to change your folder, and the files below have changed again since. It left them as they are.',
+        text: 'The app was interrupted after it had begun to change your folder. It could not complete the files below, and left them as they are.',
+        rest,
         lists: [{ title: 'Not kept', items: conflicts }],
       });
       return;
@@ -305,6 +341,7 @@ export function openPage({ document, fetch, sessionStorage, navigator, scrollTo,
     renderResult({
       title: conflicts.length > 0 ? 'Only some of the changes are in your folder' : 'The changes are in your folder',
       text: `${parts.join(' and ')} in your folder.${conflicts.length > 0 ? ` ${files(conflicts.length)} could not be kept. Those are listed first.` : ''}`,
+      rest,
       lists: [
         { title: 'Not kept', items: conflicts },
         { title: deleted ? 'Written to your folder' : 'Written to or deleted from your folder', items: kept },
@@ -319,7 +356,10 @@ export function openPage({ document, fetch, sessionStorage, navigator, scrollTo,
     const kept = state.keeps.done || run.backupFolder;
     renderResult({
       title: 'This run is finished',
-      text: run.destinationGone ? `It was closed before all chosen files were kept, because the folder was gone: ${run.destinationGone}.` : kept ? 'Files from it were kept before, perhaps in another tab. They stay in your folder.' : 'It was discarded before, perhaps in another tab. Nothing from it was kept.',
+      text: run.journal === 'damaged' ? `It was closed without finishing. ${NOBODY_KNOWS}`
+        : run.destinationGone ? `It was closed because the folder was gone: ${run.destinationGone}. Chosen files that were not in it yet were not kept.`
+          : kept ? 'Files from it were kept before, perhaps in another tab. They stay in your folder.'
+            : 'It was discarded before, perhaps in another tab. Nothing from it was kept.',
       problem,
     });
   }
@@ -752,16 +792,20 @@ export function openPage({ document, fetch, sessionStorage, navigator, scrollTo,
   function renderUsage() {
     if (view !== 'run' || !state.run) return;
     const { run } = state;
-    const { limits } = run.request;
     const { usage } = output;
+    /** A limit is shown only where it is applied. */
+    const limitOf = (name) => {
+      const { control } = LIMITS.find((limit) => limit.name === name);
+      return (state.capabilities.controls[control]?.label ?? 'unavailable') === 'unavailable' ? undefined : run.request.limits?.[name];
+    };
     const seconds = Math.max(0, Math.round((Date.now() - run.startedAt) / 1000));
     const item = (title, used, limit, unit) => el('div', {}, el('dt', {}, title),
-      el('dd', {}, el('b', {}, used === undefined ? '–' : number(Math.round(used))), limit === undefined ? ` ${unit}` : ` of ${number(limit)} ${unit}`));
+      el('dd', {}, el('b', {}, Number.isFinite(used) ? number(Math.round(used)) : '–'), limit === undefined ? ` ${unit}` : ` of ${number(limit)} ${unit}`));
     $('usage').replaceChildren(
       item('Time since the start', seconds, undefined, 'seconds'),
-      item('Memory', usage.memoryMb, limits?.memoryMb, 'MB'),
-      item('Processes', usage.processes, limits?.maxProcesses, ''),
-      item('New data on disk', usage.diskMb, limits?.diskMb, 'MB'));
+      item('Memory', usage.memoryMb, limitOf('memoryMb'), 'MB'),
+      item('Processes', usage.processes, limitOf('maxProcesses'), ''),
+      item('New data on disk', usage.diskMb, limitOf('diskMb'), 'MB'));
   }
   setInterval(renderUsage, 1000);
 
@@ -880,7 +924,7 @@ export function openPage({ document, fetch, sessionStorage, navigator, scrollTo,
     $('more').disabled = false;
     show('no-changes', current.shown === 0 && current.next === null);
     show('more-block', current.next !== null);
-    const all = Object.values(state.run?.counts ?? {}).reduce((sum, count) => sum + count, 0);
+    const all = countAll(state.run);
     $('more-text').textContent = `This page shows ${number(current.shown)}${all ? ` of ${number(all)}` : ''} files. Files that are not shown are not kept, and some of them may be able to run later.`;
     countTicked();
   }
@@ -963,6 +1007,11 @@ export function openPage({ document, fetch, sessionStorage, navigator, scrollTo,
   function countTicked() {
     const count = review.ticked.size;
     $('keep-count').textContent = count === 0 ? 'No files are ticked.' : `${number(count)} ${count === 1 ? 'file is' : 'files are'} ticked.`;
+    const rest = count === 0 ? '' : untickedText(state.run, countAll(state.run) - count, (one) => (one
+      ? 'is not ticked. It is deleted with the copy once the ticked files are kept.'
+      : 'are not ticked. They are deleted with the copy once the ticked files are kept.'));
+    $('keep-rest').textContent = rest;
+    show('keep-rest', rest !== '');
   }
 
   $('keep-form').onchange = ({ target }) => {
@@ -1030,7 +1079,27 @@ export function openPage({ document, fetch, sessionStorage, navigator, scrollTo,
   let interruption; // why Keep stopped; a later look at the same state must not wipe it
   function renderInterruptedKeep(problem) {
     interruption = problem ?? interruption;
-    const gone = state.run.destinationGone;
+    const { destinationGone: gone, journal } = state.run;
+    if (journal === 'damaged') {
+      renderResult({
+        title: 'Keeping files was interrupted',
+        text: `${state.run.problem} You can only close this run. That changes nothing in your folder, but nothing more can be kept from the run.`,
+        problem: interruption,
+        button: 'Close this run',
+        action: closeRun,
+      });
+      return;
+    }
+    if (journal === 'unreadable') {
+      renderResult({
+        title: 'Keeping files was interrupted',
+        text: state.run.problem,
+        problem: interruption,
+        button: 'Try again',
+        action: finishKeep,
+      });
+      return;
+    }
     renderResult({
       title: 'Keeping files was interrupted',
       text: gone
@@ -1038,10 +1107,11 @@ export function openPage({ document, fetch, sessionStorage, navigator, scrollTo,
         : 'Some of the files you chose may already be in your folder. The app can finish the rest. It skips files that are already there.',
       problem: interruption,
       button: 'Finish',
-      action: () => keep({ sealId: state.run.sealId, changes: [] }, $('again'), $('result-error')),
+      action: finishKeep,
     });
     show('end-keep', Boolean(gone));
   }
+  const finishKeep = () => keep({ sealId: state.run.sealId, changes: [] }, $('again'), $('result-error'));
 
   $('end-keep').onclick = async () => {
     // The folder may be back since the page looked. Then only Finish is right.
@@ -1054,15 +1124,22 @@ export function openPage({ document, fetch, sessionStorage, navigator, scrollTo,
     $('confirm-end').showModal();
   };
   $('confirm-end-cancel').onclick = () => $('confirm-end').close();
-  $('confirm-end-go').onclick = async () => {
+  $('confirm-end-go').onclick = () => {
     $('confirm-end').close();
+    closeRun();
+  };
+
+  /** Ends an interrupted Keep that cannot be finished. */
+  async function closeRun() {
     busy = true;
+    $('again').disabled = true;
     try {
       const { written, conflicts } = await post(`/api/runs/${state.run.id}/end`);
       state = await get('/api/state').catch(() => state); // knows where the originals are
       ended = state.run?.id;
       interruption = undefined;
-      renderResult({
+      if (state.run?.journal === 'damaged') renderResult({ title: 'The run is closed', text: NOBODY_KNOWS });
+      else renderResult({
         title: 'The run is closed',
         text: conflicts.length > 0 ? `${files(conflicts.length)} could not be completed, because the folder is gone. Those are listed first.` : 'Everything had been completed before the interruption.',
         lists: [{ title: 'Not completed', items: conflicts }, { title: 'Completed before the interruption', items: written.map((path) => ({ path })) }],
@@ -1072,7 +1149,8 @@ export function openPage({ document, fetch, sessionStorage, navigator, scrollTo,
       busy = false;
       if (view !== 'signin') await refresh(error).catch(offline);
     }
-  };
+    $('again').disabled = false;
+  }
 
   $('discard').onclick = () => $('confirm').showModal();
   $('confirm-cancel').onclick = () => $('confirm').close();

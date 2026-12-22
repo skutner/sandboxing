@@ -2,9 +2,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { AppError, CONTROLS, ENDINGS, LABELS, RUN_STATES } from '../../src/contracts.mjs';
+import { ACTIVE_STATES, AppError, CONTROLS, ENDINGS, LABELS, RUN_STATES } from '../../src/contracts.mjs';
 import { startServer } from '../../src/server/http.mjs';
-import { createOutputWindow, cut, groupOf, labelWords, processLimitText, size, startsTicked, tooManyToSend, toRanges } from '../../src/server/page/app.mjs';
+import { ACTIVE, createOutputWindow, cut, groupOf, labelWords, processLimitText, size, startsTicked, tooManyToSend, toRanges } from '../../src/server/page/app.mjs';
 import { createFakeManager } from '../fixtures/fake-manager.mjs';
 import { openTab } from '../fixtures/page-stand-in.mjs';
 
@@ -51,6 +51,11 @@ test('every state and every ending has words', () => {
   const block = (name) => new RegExp(`const ${name} = \\{([^;]*)\\};`).exec(script)[1];
   for (const ending of ENDINGS) assert.match(block('ENDING_WORDS'), new RegExp(`['\\s]${ending}'?:`), ending);
   for (const state of RUN_STATES) assert.ok(script.includes(`${state}:`) || script.includes(`'${state}'`) || state === 'done', state);
+});
+
+test('the page knows exactly the active states of the manager', () => {
+  assert.deepEqual([...ACTIVE], [...ACTIVE_STATES]);
+  assert.equal(script.split("'installing', 'running'").length, 2, 'and it lists them once');
 });
 
 test('every input has a label, and every id that is referred to exists once', () => {
@@ -350,6 +355,50 @@ test('Keep: written and deleted files are listed apart, with the place of the or
   assert.match(page.text('result-backup'), /replaced or deleted stay here for 7 days: .*backup$/);
 });
 
+test('Keep: the page says how many changes are not ticked and that they are deleted, before and after', async (t) => {
+  const { page } = await open(t);
+  await runToReview(page);
+  assert.equal(page.text('keep-rest'), '8 changes are not ticked. They are deleted with the copy once the ticked files are kept.');
+  assert.ok(page.$('keep').getAttribute('aria-describedby').includes('keep-rest'), 'it belongs to the button');
+  boxes(page).find((box) => !box.checked).click();
+  assert.match(page.text('keep-rest'), /^7 changes are not ticked/);
+  page.$('tick-none').click();
+  boxes(page).find((box) => box.checked).click();
+  assert.equal(page.shows('keep-rest'), false, 'without a tick nothing can be kept, so nothing is deleted');
+  boxes(page).find((box) => box.dataset.n === '1').click();
+  assert.match(page.text('keep-rest'), /^12 changes are not ticked/);
+  page.$('keep').click();
+  await page.until(() => page.view() === 'result');
+  assert.equal(page.text('result-rest'), '12 changes were not ticked. They are deleted with the copy.');
+});
+
+test('Keep: changes that this page has not loaded count as not ticked too', async (t) => {
+  const { page } = await open(t);
+  await runToReview(page, 'huge');
+  const all = 250000;
+  const loaded = boxes(page).length + page.document.querySelectorAll('#fixed-files .file').length;
+  assert.ok(loaded < all);
+  assert.ok(page.text('keep-rest').startsWith(`${(all - ticked(page).length).toLocaleString('en')} changes are not ticked`), page.text('keep-rest'));
+});
+
+test('Keep: after a conflict the copy stays, and the page names it instead of saying that it is deleted', async (t) => {
+  const { page } = await open(t, { change: (fake) => {
+    const { keep } = fake;
+    fake.keep = async (...args) => { const result = await keep(...args); fake.state().run.copyFolder = '/runs/x/sealed/work'; return result; };
+  } });
+  await runToReview(page, 'partial');
+  page.$('keep').click();
+  await page.until(() => page.view() === 'result');
+  assert.equal(page.text('result-rest'), '8 changes were not ticked, so they were not kept.');
+  assert.equal(page.text('result-copy'), 'The copy of the project stays here for 7 days, with the files as the run left them: /runs/x/sealed/work');
+});
+
+test('Keep: a GitHub project has files, not changes', async (t) => {
+  const { page } = await open(t);
+  await runToReview(page, 'npm test', true);
+  assert.match(page.text('keep-rest'), /^9 files are not ticked\. They are deleted with the copy/);
+});
+
 test('Keep: when nothing was replaced, no place for originals is named', async (t) => {
   const { page } = await open(t);
   await runToReview(page);
@@ -520,8 +569,67 @@ test('when the folder of an interrupted Keep is gone, the run can be closed, and
   assert.deepEqual(manager.calls.map(([name]) => name), ['endKeep']);
   const second = another(page.token());
   await second.until(() => second.view() === 'result');
-  assert.match(second.text('result-text'), /closed before all chosen files were kept/);
+  assert.equal(second.text('result-text'), 'It was closed because the folder was gone: /gone/project. Chosen files that were not in it yet were not kept.');
   assert.doesNotMatch(second.text('result-text'), /stay in your folder/);
+});
+
+test('an interrupted Keep whose journal is damaged can only be closed, and the page says what the app does not know', async (t) => {
+  for (const backupFolder of ['/runs/x/backup', undefined]) {
+    const { page, manager, another } = await open(t, { run: { state: 'keeping', sealId: 'a', journal: 'damaged', problem: 'The notes are damaged.', ...(backupFolder && { backupFolder }) }, change: (fake) => {
+      fake.endKeep = async (id) => {
+        fake.calls.push(['endKeep', id]);
+        fake.state().run.state = 'done';
+        return { written: [], conflicts: [{ path: '…', reason: 'Nobody knows.' }] };
+      };
+    } });
+    assert.equal(page.text('result-text'), 'The notes are damaged. You can only close this run. That changes nothing in your folder, but nothing more can be kept from the run.');
+    assert.deepEqual([page.text('again'), page.shows('end-keep')], ['Close this run', false]);
+    page.$('again').click();
+    await page.until(() => page.text('result-title') === 'The run is closed');
+    assert.deepEqual(manager.calls.map(([name]) => name), ['endKeep'], 'never Finish');
+    assert.match(page.text('result-text'), /^The app does not know which of the chosen files are in your folder\./);
+    assert.deepEqual(lists(page), {});
+    assert.equal(page.shows('result-backup'), backupFolder !== undefined);
+    assert.equal(page.$('again').disabled, false);
+    if (!backupFolder) continue; // a new tab then shows the start
+    const second = another(page.token());
+    await second.until(() => second.view() === 'result');
+    assert.match(second.text('result-text'), /^It was closed without finishing\. The app does not know/);
+    assert.doesNotMatch(second.text('result-text'), /Nothing from it was kept|stay in your folder/);
+  }
+});
+
+test('closing a run with a damaged journal that fails says why, and can be tried again', async (t) => {
+  let full = true;
+  const { page } = await open(t, { run: { state: 'keeping', sealId: 'a', journal: 'damaged', problem: 'The notes are damaged.' }, change: (fake) => {
+    fake.endKeep = async () => {
+      if (full) throw new AppError('failed', 'The disk is full.');
+      fake.state().run.state = 'done';
+      return { written: [], conflicts: [{ path: '…', reason: 'Nobody knows.' }] };
+    };
+  } });
+  page.$('again').click();
+  await page.until(() => page.text('result-error') === 'The disk is full.');
+  assert.deepEqual([page.text('again'), page.$('again').disabled], ['Close this run', false]);
+  full = false;
+  page.$('again').click();
+  await page.until(() => page.text('result-title') === 'The run is closed');
+});
+
+test('an interrupted Keep whose journal cannot be read offers another try, not Finish and not closing', async (t) => {
+  const { page, manager } = await open(t, { run: { state: 'keeping', sealId: '1000'.padStart(64, '0'), journal: 'unreadable', problem: 'The notes cannot be read.' }, change: (fake) => {
+    fake.keep = async (id, choice) => { fake.calls.push(['keep', id, choice]); throw new AppError('failed', 'Your computer reported a file error (EACCES).'); };
+  } });
+  assert.deepEqual([page.text('result-text'), page.text('again'), page.shows('end-keep')], ['The notes cannot be read.', 'Try again', false]);
+  page.$('again').click();
+  await page.until(() => /EACCES/.test(page.text('result-error')));
+  assert.deepEqual(manager.calls.map(([name, , choice]) => [name, choice.changes]), [['keep', []]]);
+  assert.equal(page.text('again'), 'Try again');
+  // Meanwhile another tab found it damaged and closed the run.
+  manager.keep = async () => { Object.assign(manager.state().run, { state: 'done', journal: 'damaged' }); return { written: [], conflicts: [{ path: '…', reason: 'Nobody knows.' }] }; };
+  page.$('again').click();
+  await page.until(() => page.text('result-title') === 'This run is finished');
+  assert.match(page.text('result-text'), /^It was closed without finishing\. The app does not know/);
 });
 
 test('closing is not offered while the folder is there, also when it came back after the page was loaded', async (t) => {
@@ -614,6 +722,33 @@ test('review: without a known ending nothing is ticked, and the page does not sa
   assert.equal(page.text('review-ending'), 'The run has ended.');
   assert.equal(page.text('review-problem'), 'No network. The main command did not run.');
   assert.match(page.text('review-cut'), /did not go as planned.*Nothing is ticked/);
+});
+
+test('the page says that a run did not start only when it did not', async (t) => {
+  for (const [failure, title] of [
+    ['start', 'The run did not start'], ['review', 'The changes cannot be reviewed'], ['discard', 'The copy could not be deleted completely'], [undefined, 'There is nothing to review'],
+  ]) {
+    const { page } = await open(t, { run: { state: 'failed', failure, problem: 'This is why.' } });
+    assert.deepEqual([page.text('result-title'), page.text('result-text')], [title, 'This is why.']);
+  }
+});
+
+test('a running program: no limit is shown that is not applied, and no number that was not measured', async (t) => {
+  const { page } = await open(t, { scenario: 'gap', change: (fake) => {
+    const { capabilities } = fake.state();
+    capabilities.controls = { ...capabilities.controls, memory: { label: 'unavailable' } };
+    const { events } = fake;
+    // Null is what JSON makes of a number that could not be read.
+    fake.events = async function* changed(...args) {
+      for await (const event of events(...args)) yield event.type === 'usage' ? { ...event, memoryMb: null, processes: undefined } : event;
+    };
+  } });
+  fill(page, 'forever');
+  for (const name of ['memoryMb', 'maxProcesses']) page.$(`${name}-accept`).click();
+  page.$('start').click();
+  const shown = () => Object.fromEntries(page.$('usage').querySelectorAll('div').map((item) => [item.querySelector('dt').textContent, item.querySelector('dd').textContent.trim()]));
+  await page.until(() => /^\d+ of 2,048 MB$/.test(shown()['New data on disk']), 'the numbers');
+  assert.deepEqual([shown().Memory, shown().Processes], ['– MB', '–']);
 });
 
 test('a stuck run is asked to stop again only when that can help', async (t) => {

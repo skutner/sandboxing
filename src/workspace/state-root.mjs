@@ -10,7 +10,7 @@ import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { AppError, runPaths } from '../contracts.mjs';
-import { big, hashFile, lstatOrNull, readJson, walk, writeJson } from './files.mjs';
+import { big, hashFile, lstatOrNull, readJournal, readJson, walk, writeJson } from './files.mjs';
 
 const run = promisify(execFile);
 const windows = process.platform === 'win32';
@@ -245,12 +245,16 @@ export async function installTools(root, version, files) {
 /**
  * Deletes a run. Safe to repeat. `run.json` goes last, so an interrupted Discard is noticed.
  * Refuses anything that is not a run folder inside a state root, and refuses with `busy` while
- * a Keep is unfinished, because `backup` can then hold the only copy of a file.
+ * a Keep is unfinished, or when its journal does not tell, because `backup` can then hold the only
+ * copy of a file.
  */
 export async function removeRun(paths) {
   const expected = await requireRun(paths);
   if (expected === null) return;
-  const journal = await readJson(expected.journal);
+  const journal = await readJournal(expected).catch((error) => {
+    if (error instanceof AppError) return { state: 'damaged' };
+    throw error;
+  });
   if (journal !== null && journal.state !== 'done') throw new AppError('busy', 'Keeping changes was interrupted. Finish it first, because this run can hold the only copy of a file.');
 
   await hideBox(expected);
@@ -267,6 +271,13 @@ export async function removeCopies(paths) {
   await hideBox(expected);
   const copies = ['box', 'sealed', 'blobs', 'input', 'baseline'].map((name) => path.basename(expected[name]));
   await removeEntries(expected.run, (await fs.readdir(expected.run)).filter((name) => copies.includes(name) || name.startsWith(HIDDEN)));
+}
+
+/** Deletes the saved originals of a Keep that has changed nothing. For any other, they can be the only copies. */
+export async function removeOriginals(paths) {
+  const expected = await requireRun(paths);
+  if (expected === null || !(await lstatOrNull(expected.backup))?.isDirectory()) return;
+  await removeEntries(expected.backup, await fs.readdir(expected.backup));
 }
 
 /** The paths of an existing run folder inside a state root, or null when it is gone. */

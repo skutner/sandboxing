@@ -318,6 +318,25 @@ describe('keep', { concurrency: true }, () => {
     }
   });
 
+  test('a Finish that changes nothing deletes the originals it saved, also when it is cut off there', posix, async (t) => {
+    const run = await setUp(t, EDITS);
+    await interrupt(run, 'backed-up', ['a.txt']);
+    assert.equal(fs.readFileSync(path.join(run.paths.backup, String(run.number('a.txt')), 'a.txt'), 'utf8'), 'a');
+    write(run.project, { 'a.txt': 'mine' });
+    const stop = new Error('stop');
+    await assert.rejects(finishKeep({ paths: run.paths, onStep: (name) => { if (name === 'emptied') throw stop; } }), stop);
+    assert.deepEqual([fs.existsSync(run.paths.journal), fs.readdirSync(run.paths.backup)], [true, []], 'the journal goes last');
+    assert.deepEqual((await finishKeep({ paths: run.paths })).conflicts.map((conflict) => conflict.path), ['a.txt']);
+    assert.deepEqual([fs.existsSync(run.paths.journal), fs.readdirSync(run.paths.backup)], [false, []]);
+    assert.equal(tree(run.project)['a.txt'], '644 mine');
+    // Without the folder there is nothing to delete, and Finish still ends.
+    await interrupt(run, 'journal', ['b.txt']);
+    write(run.project, { 'b.txt': 'mine' });
+    fs.rmdirSync(run.paths.backup);
+    await finishKeep({ paths: run.paths });
+    assert.equal(fs.existsSync(run.paths.journal), false);
+  });
+
   test('a Finish that finds its own change edited does not count as one that changed nothing', posix, async (t) => {
     // `written` is empty here too, but the only copy of the original is in `backup`.
     for (const [when, name] of [['placed', 'a.txt'], ['deleted', 'b.txt'], ['announced', 'a.txt']]) {
@@ -583,6 +602,17 @@ describe('keep, when something changes in between', () => {
     const result = await finishKeep({ paths: run.paths });
     assert.deepEqual([result.written, result.conflicts.map((conflict) => conflict.path)], [[], ['new.txt']]);
     assert.deepEqual([fs.statSync(target).size, fs.statSync(target).ino], [0, mine]);
+  });
+
+  test('an empty file whose record is damaged is left alone, and Finish still ends', posix, async (t) => {
+    const run = await setUp(t, { changes: { 'new.txt': 'reviewed' } });
+    patchLink(t, run);
+    const stop = new Error('stop');
+    await assert.rejects(run.keep({ onStep: (name) => { if (name === 'claimed') throw stop; } }), stop);
+    fs.writeFileSync(path.join(run.paths.run, 'claim.json'), '{"claim":');
+    const result = await finishKeep({ paths: run.paths });
+    assert.deepEqual([result.written, result.conflicts.map((conflict) => conflict.path)], [[], ['new.txt']]);
+    assert.equal(fs.statSync(path.join(run.project, 'new.txt')).size, 0);
   });
 
   test('a file that appears at the last moment is never overwritten, without hard links', posix, async (t) => {

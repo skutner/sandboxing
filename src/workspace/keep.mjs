@@ -7,10 +7,11 @@ import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import { AppError } from '../contracts.mjs';
 import {
-  NO_LINKS, Unreadable, big, blobPath, byPath, contains, explain, hashFile, inside, lstatOrNull, readJson, runAll, sameFile,
-  syncFolder, writeJson,
+  NO_LINKS, Unreadable, big, blobPath, byPath, contains, explain, hasOriginals, hashFile, inside, lstatOrNull, readJournal, readJson,
+  runAll, sameFile, syncFolder, writeJson,
 } from './files.mjs';
 import { sealIdOf } from './seal.mjs';
+import { removeOriginals } from './state-root.mjs';
 
 const windows = process.platform === 'win32';
 const badRequest = (message, field) => new AppError('bad-request', message, { field });
@@ -213,12 +214,14 @@ async function makeParents(destination, relative, onStep) {
 /** Writes the new content beside its target, and reads it back from there. */
 async function writeTemp(paths, step, temp, now, onStep) {
   const blob = blobPath(paths, step.hash);
+  const stored = await lstatOrNull(blob);
+  if (stored === null) throw new Blocked('The stored copy of this file is missing.');
   // For a new file the user's own default permissions apply. A replaced file keeps its own.
   const mode = step.before !== null ? 0o600 : step.executable ? 0o777 : 0o666;
   const handle = await fs.open(temp, constants.O_RDWR | constants.O_CREAT | constants.O_EXCL | NO_LINKS, mode);
   try {
     await onStep('temp-created');
-    await hashFile(blob, await fs.lstat(blob, big), handle);
+    await hashFile(blob, stored, handle);
     if (step.before !== null && !windows) {
       const old = Number(now.stat.mode & 0o777n); // never setuid, setgid or sticky
       await handle.chmod(step.executable ? old | ((old & 0o444) >> 2) : old & ~0o111);
@@ -241,7 +244,9 @@ const claimOf = (step, stat) => JSON.stringify([step.n, ...[stat.birthtimeNs, st
 /** True for the empty file that this Keep itself put at a path, and for no other empty file. */
 async function isOurClaim(paths, step, now) {
   if (step.before !== null || now.kind !== 'file' || now.stat.size !== 0n) return false;
-  return (await readJson(claimFile(paths)))?.claim === claimOf(step, now.stat);
+  // When the record of it is damaged, the file could be the user's.
+  const saved = await readJson(claimFile(paths)).catch((error) => { if (!(error instanceof AppError)) throw error; });
+  return saved?.claim === claimOf(step, now.stat);
 }
 
 /** Gives a new file its name. Unlike a rename, this cannot replace a file that just appeared. */
@@ -409,6 +414,10 @@ async function apply(paths, journal, onStep) {
   if (written.length === 0 && !progress.changed) {
     // The user's folder is as it was, so this Keep never happened, and the review can go on.
     await fs.rm(finishedFile(paths), { force: true }); // first, or it could count for the next Keep
+    // The user still has these files, and perhaps newer ones. The journal goes last: originals
+    // without one mean that it was lost.
+    await removeOriginals(paths);
+    await onStep('emptied');
     await fs.rm(paths.journal);
     await syncFolder(paths.run);
     return result;
@@ -451,11 +460,13 @@ export async function keep({ paths, seal, sealId, numbers, destination, onStep =
   const request = JSON.stringify([sealId, chosen.map((change) => change.n), destination]);
 
   try {
-    const earlier = await readJson(paths.journal);
+    const earlier = await readJournal(paths);
     if (earlier !== null) {
       if (earlier.request !== request) throw new AppError('busy', 'Changes from this run were already kept.');
       return await finish(paths, earlier, onStep);
     }
+    // An earlier Keep saved them, and its journal was lost. A new one could not tell what is whose.
+    if (await hasOriginals(paths)) throw new AppError('failed', 'The app\'s notes about an earlier Keep of this run are missing.');
     const github = seal.sourceKind === 'github';
     const target = await checkDestination(paths, destination, github);
     const exists = (await lstatOrNull(target)) !== null;
@@ -486,13 +497,13 @@ export async function keep({ paths, seal, sealId, numbers, destination, onStep =
 
 const finish = (paths, journal, onStep) => (journal.state === 'done' ? journal.result : apply(paths, journal, onStep));
 
-const NONE = 'There is no unfinished Keep.';
+const NONE = 'The app has no notes about an unfinished Keep.';
 
 /** Completes a Keep that was cut off. Safe to repeat; returns what `keep` would have returned. */
 export async function finishKeep({ paths, onStep = () => {} }) {
-  const journal = await readJson(paths.journal);
-  if (journal === null) throw new AppError('not-found', NONE);
   try {
+    const journal = await readJournal(paths);
+    if (journal === null) throw new AppError('not-found', NONE);
     return await finish(paths, journal, onStep);
   } catch (error) {
     throw explain(error);
@@ -500,16 +511,18 @@ export async function finishKeep({ paths, onStep = () => {} }) {
 }
 
 /**
- * Ends a Keep that was cut off and whose folder no longer exists, so that it can never be
- * finished. Changes nothing outside the run, and leaves `backup` alone. `conflicts` holds what
- * was not finished. Refuses while the folder is there.
+ * Ends a Keep that was cut off and can never be finished, because its folder no longer exists or its
+ * journal is damaged. Changes nothing outside the run, and leaves `backup` alone. `conflicts` holds
+ * what was not finished, or one entry for all of it when nobody can tell. Refuses while the folder is
+ * there, and while the journal only cannot be read.
  */
 export async function endKeep({ paths }) {
   try {
-    const journal = await readJson(paths.journal);
+    const journal = await readJournal(paths).catch((error) => { if (!(error instanceof AppError)) throw error; });
+    if (journal === undefined || (journal === null && (await hasOriginals(paths)))) return await closeUnknown(paths);
     if (journal === null) throw new AppError('not-found', NONE);
     if (journal.state === 'done') return journal.result;
-    if (!isDestinationGone(journal)) throw new AppError('busy', 'The folder is there again, so keeping the files can still be finished.');
+    if (!isDestinationGone(journal)) throw new AppError('busy', 'The folder is there, so keeping the files can still be finished.');
     const text = await fs.readFile(finishedFile(paths), 'utf8').catch(() => '');
     const finished = new Set([...text.matchAll(/\[(\d+)\]/g)].map((match) => Number(match[1])));
     const result = { written: [], conflicts: [] };
@@ -523,6 +536,17 @@ export async function endKeep({ paths }) {
   } catch (error) {
     throw explain(error);
   }
+}
+
+/**
+ * Ends a Keep whose journal is damaged or lost. The damaged one is copied, not renamed: without a
+ * journal the run would look as if nothing was written, and Discard would delete the originals.
+ */
+async function closeUnknown(paths) {
+  await fs.copyFile(paths.journal, path.join(paths.run, 'keep-damaged.json')).catch((error) => { if (error.code !== 'ENOENT') throw error; });
+  const result = { written: [], conflicts: [{ path: '…', reason: 'The app does not know which of the chosen files it wrote.' }] };
+  await writeJson(paths.journal, { state: 'done', unknown: true, finishedAt: Date.now(), result });
+  return result;
 }
 
 /** The folder is gone, so only what is saved in the run can tell how far a step came. */

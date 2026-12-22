@@ -50,6 +50,6 @@ bin/sandboxing.mjs -> src/runs/manager.mjs -> src/runner/runner.mjs -> MXC -> th
 - **`src/engine/mxc.mjs` is the only file that knows MXC.** `policy.mjs` decides what each phase may read, write and reach.
 - **The blobs are the only truth after a run.** Sealing reads each file once into `blobs/`. The page, the diffs and Keep never read the workspace again.
 - **Text from a project, a program or the engine is hostile.** It goes through `src/text.mjs` before it is shown, and the page uses only `textContent`.
-- **Deleting goes through `removeRun` and `removeCopies`** in `src/workspace/state-root.mjs`. Do not use `fs.rm` on a run: it can be led outside by a swapped folder.
+- **Deleting goes through `removeRun`, `removeCopies` and `removeOriginals`** in `src/workspace/state-root.mjs`. Do not use `fs.rm` on a run: it can be led outside by a swapped folder.
 
 A folder on Linux can look changed from inside the sandbox without being changed, because bubblewrap shows a throwaway copy. Tests judge by the real disk.

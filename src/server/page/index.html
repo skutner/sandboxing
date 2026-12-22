@@ -219,9 +219,10 @@
         </div>
         <div class="go">
           <p id="keep-count" role="status"></p>
+          <p id="keep-rest" hidden></p>
           <div id="keep-error" class="error" role="alert"></div>
           <p class="line">
-            <button class="primary" id="keep">Keep the ticked files</button>
+            <button class="primary" id="keep" aria-describedby="keep-rest">Keep the ticked files</button>
             <button type="button" id="discard">Discard everything</button>
           </p>
         </div>
@@ -239,7 +240,9 @@
     <section id="view-result" aria-labelledby="result-title" hidden>
       <h1 id="result-title" tabindex="-1"></h1>
       <p id="result-text"></p>
+      <p id="result-rest" hidden></p>
       <p id="result-backup" class="notice" hidden></p>
+      <p id="result-copy" class="notice" hidden></p>
       <div id="result-lists"></div>
       <p id="result-error" class="error" role="alert"></p>
       <p class="line"><button type="button" class="primary" id="again"></button> <button type="button" id="end-keep" hidden>Close this run without finishing</button></p>

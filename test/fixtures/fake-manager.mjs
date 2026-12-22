@@ -184,7 +184,7 @@ export function createFakeManager({ scenario = 'ready', stepMs = 5, run: savedRu
     enter('preparing');
     await sleep(stepMs);
     if (has('crash')) {
-      enter('failed', { problem: `The folder could not be copied: ${HOSTILE.title} changed while it was read.` });
+      enter('failed', { failure: 'start', problem: `The folder could not be copied: ${HOSTILE.title} changed while it was read.` });
       return;
     }
     if (install) {

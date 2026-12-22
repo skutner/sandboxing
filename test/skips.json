@@ -100,7 +100,9 @@
       "a Finish that finds its own change edited does not count as one that changed nothing",
       "a Keep whose folder is gone can be ended: what was not finished is listed, and the originals stay",
       "only a folder that does not exist, and that Finish cannot create, counts as gone",
-      "a new folder whose place is gone cannot be finished, and is not created elsewhere"
+      "a new folder whose place is gone cannot be finished, and is not created elsewhere",
+      "a Finish that changes nothing deletes the originals it saved, also when it is cut off there",
+      "an empty file whose record is damaged is left alone, and Finish still ends"
     ],
     "test/unit/macos.test.mjs": [
       "only processes that carry the marker are selected",
@@ -180,7 +182,14 @@
       "a record that only cannot be read is not called damaged, and Stop reads it again",
       "originals that cannot be looked at are treated as the only copies",
       "copies that cannot be deleted do not turn a Keep into a failure",
-      "a Discard is on disk before anything is deleted, so it goes on after a crash"
+      "a Discard is on disk before anything is deleted, so it goes on after a crash",
+      "a Discard that fails names its own reason, also when the run was too large to review",
+      "a crash before each step of closing a run never loses the original: cut off",
+      "a crash before each step of closing a run never loses the original: empty",
+      "a crash before each step of closing a run never loses the original: an empty object",
+      "a crash before each step of closing a run never loses the original: the text null",
+      "a crash before each step of closing a run never loses the original: missing",
+      "a crash before each step of closing a run never loses the original: a missing stored copy"
     ],
     "test/sandbox/swap.test.mjs": [
       "the program cannot replace them, and could if the box were not locked"

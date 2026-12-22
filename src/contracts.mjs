@@ -291,10 +291,13 @@ export const FILE_CAPS = Object.freeze({ entries: 250000, bytes: 10 * 1024 ** 3,
  * @property {string[]} heldBack
  * @property {string} [sealId]
  * @property {Record<string, number>} [counts] changes by kind
- * @property {string} [problem] what went wrong, for `failed` and `stuck`
- * @property {string} [backupFolder] where the replaced and deleted originals are: for 7 days after a Keep, and while an interrupted one can be ended
+ * @property {string} [problem] what went wrong, for `failed`, `stuck`, and `keeping` with `journal`
+ * @property {'start' | 'review' | 'discard'} [failure] what did not work, for `failed`: the program never started, its changes cannot be reviewed, or the copy could not be deleted
+ * @property {string} [backupFolder] where the replaced and deleted originals are: for 7 days after a Keep, and while an interrupted one can be ended or its journal tells nothing
+ * @property {string} [copyFolder] the run's copy of the project, which stays for 7 days after a Keep that could not write everything
+ * @property {'damaged' | 'unreadable'} [journal] the app cannot tell what an interrupted Keep wrote. In `keeping`: `damaged`, only `endKeep` works; `unreadable`, `keep` can be tried again. In `done`, `damaged`: it was ended like that
  * @property {boolean} [canRetry] another try can help: `stop` in `stuck`, `collect` in `review` without a seal
- * @property {string} [destinationGone] the folder of an interrupted Keep that no longer exists; only then `endKeep` works
+ * @property {string} [destinationGone] the folder of an interrupted Keep that no longer exists; `endKeep` works then
  *
  * @typedef {{ folder: string, project: string, deletedAt: number }} Backup originals that a Keep replaced or
  *   deleted: where they are, the project they belong to, and when the app deletes them
@@ -304,7 +307,7 @@ export const FILE_CAPS = Object.freeze({ entries: 250000, bytes: 10 * 1024 ** 3,
  *   `backups` holds every backup that still exists, also from runs that are no longer shown
  * @property {() => Promise<void>} checkAgain repeats the self-test
  * @property {(id: string) => Promise<void>} collect tries again to collect the changes of a run in `review` without a seal
- * @property {(id: string) => Promise<{ written: string[], conflicts: Conflict[] }>} endKeep ends an interrupted Keep whose folder no longer exists
+ * @property {(id: string) => Promise<{ written: string[], conflicts: Conflict[] }>} endKeep ends an interrupted Keep whose folder no longer exists or whose journal is damaged
  * @property {(request: RunRequest) => Promise<{ id: string }>} start
  * @property {(id: string) => Promise<void>} stop
  * @property {(id: string) => Promise<void>} discard

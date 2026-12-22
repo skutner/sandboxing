@@ -173,7 +173,7 @@ export async function copyIn({ source, paths, signal, caps, minFreeMb }) {
 /**
  * Records a project that was extracted straight into `work`. Every file is stored.
  * Call it only after `killRun` confirmed that extraction has ended. Throws `too-large` over a
- * cap, over `maxBytes`, or with less than `minFreeMb` (1024) left on the disk.
+ * cap or over `maxBytes`, and `low-space` with less than `minFreeMb` (1024) left on the disk.
  * @returns {Promise<{ baseline: import('../contracts.mjs').Manifest, skipped: import('../contracts.mjs').Skipped[] }>}
  */
 export async function readBaseline({ paths, signal, caps, maxBytes, minFreeMb }) {

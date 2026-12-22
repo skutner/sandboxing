@@ -2,7 +2,7 @@
 // test/sandbox/lifecycle.test.mjs does the same with real sandboxes and real crashes.
 
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import net from 'node:net';
@@ -14,8 +14,10 @@ import { gzipSync } from 'node:zlib';
 import { AppError, CONTROLS, EngineError, FILE_CAPS, runPaths } from '../../src/contracts.mjs';
 import { newRef } from '../../src/limits/index.mjs';
 import { openManager } from '../../src/runs/manager.mjs';
+import { startServer } from '../../src/server/http.mjs';
 import { keep } from '../../src/workspace/keep.mjs';
 import { openStateRoot } from '../../src/workspace/state-root.mjs';
+import { openTab } from '../fixtures/page-stand-in.mjs';
 
 const LIMITS = Object.freeze({ memoryMb: 512, cpuPercent: 100, maxProcesses: 64, timeSeconds: 60, diskMb: 100 });
 const MB = 1048576;
@@ -25,12 +27,14 @@ const notRoot = { skip: posix.skip || (process.getuid?.() === 0 && 'root can rea
 
 /**
  * What a state root is told by the file system, instead of the truth: `freeMb` for its free disk
- * space, and `onCopy` before each file that is copied into a run. Set once for all tests, because
- * they run at the same time.
+ * space, `onCopy` before each file that is copied into a run, `full` when no state file can be
+ * saved, and `unreadable` for one file that cannot be read. Set once for all tests, because they
+ * run at the same time.
  */
 const pretend = new Map();
 const pretended = (file) => [...pretend].find(([root]) => String(file).startsWith(root))?.[1];
-const { statfs, copyFile } = fs.promises;
+const { statfs, copyFile, open, readFile } = fs.promises;
+const failure = (code) => Object.assign(new Error(`${code}: made up by a test`), { code, syscall: 'open' });
 fs.promises.statfs = async (folder, ...rest) => {
   const freeMb = pretended(folder)?.freeMb;
   return freeMb === undefined ? statfs(folder, ...rest) : { bsize: 1, bavail: freeMb * MB };
@@ -38,6 +42,14 @@ fs.promises.statfs = async (folder, ...rest) => {
 fs.promises.copyFile = async (from, to, ...rest) => {
   pretended(to)?.onCopy?.();
   return copyFile(from, to, ...rest);
+};
+fs.promises.open = async (file, flags, ...rest) => {
+  if (flags === 'w' && pretended(file)?.full) throw failure('ENOSPC');
+  return open(file, flags, ...rest);
+};
+fs.promises.readFile = async (file, ...rest) => {
+  if (pretended(file)?.unreadable === file) throw failure('EACCES');
+  return readFile(file, ...rest);
 };
 syncBuiltinESMExports();
 
@@ -171,6 +183,9 @@ async function review(env, options = {}, request = {}) {
   return { ...opened, id, run: opened.manager.state().run };
 }
 
+/** The Windows machines of the tests can be several times slower. */
+const SLOW = process.platform === 'win32' ? 4 : 1;
+
 describe('the run manager', { concurrency: true }, () => {
   test('a run, from the copy to Keep', async (t) => {
     const env = await setUp(t, { files: { 'a.txt': 'one\n', 'b.txt': 'two\n', '.env': 'SECRET=1' } });
@@ -300,7 +315,7 @@ describe('the run manager', { concurrency: true }, () => {
     assert.equal(fs.readFileSync(path.join(env.project, 'a.txt'), 'utf8'), 'one\n');
   });
 
-  test('Stop ends the copy and the download at once', { timeout: 20000 }, async (t) => {
+  test('Stop ends the copy and the download at once', { timeout: SLOW * 20000 }, async (t) => {
     const env = await setUp(t, { files: Object.fromEntries(Array.from({ length: 400 }, (_, i) => [`f${i}`, 'x'])) });
     const { manager } = await env.open({ fetch: (_, { signal }) => new Promise((resolve, reject) => { signal.addEventListener('abort', () => reject(signal.reason)); }) });
     let copied = 0;
@@ -444,6 +459,7 @@ describe('the run manager', { concurrency: true }, () => {
     assert.equal(stateOf(again), 'review', 'also after a restart');
     assert.deepEqual((await again.keep(id, { sealId, changes: [2] })).written, ['new.txt']);
     assert.equal(fs.readFileSync(path.join(env.project, 'a.txt'), 'utf8'), 'mine\n');
+    assert.deepEqual([again.state().run.backupFolder, again.state().backups], [undefined, []], 'nothing was replaced, so there is no original to copy back');
   });
 
   test('a Finish that only finds its own change edited ends the run, and the original is listed', async (t) => {
@@ -470,6 +486,26 @@ describe('the run manager', { concurrency: true }, () => {
       await manager.close(); // waits for the deletion
       assert.equal(conflicts.length, edited ? 1 : 0);
       assert.deepEqual([paths.sealed, paths.blobs, paths.baseline].map((copy) => fs.existsSync(copy)), [edited, edited, edited]);
+    }
+  });
+
+  test('copies whose deletion was cut off go at the next start; those of a Keep with conflicts stay and are named', async (t) => {
+    for (const edited of [true, false]) {
+      const env = await setUp(t);
+      const { id, sealId, paths, original } = await interruptKeep(env, 'placed');
+      if (edited) fs.writeFileSync(path.join(env.project, 'new.txt'), 'mine\n');
+      const { manager } = await env.open();
+      await manager.keep(id, { sealId, changes: [] });
+      const { copyFolder } = manager.state().run;
+      assert.equal(copyFolder, edited ? path.join(paths.sealed, 'work') : undefined);
+      if (edited) assert.equal(fs.readFileSync(path.join(copyFolder, 'new.txt'), 'utf8'), 'new\n', 'the version that was not written');
+      await manager.close();
+      if (!edited) write(paths.run, { 'sealed/work/a.txt': 'left', 'blobs/left': 'left', 'baseline.json': '{}' }); // as after a crash in the middle
+      const { manager: again } = await env.open();
+      assert.deepEqual([again.state().run, again.state().backups.map(({ folder }) => folder)], [null, [paths.backup]]);
+      await again.close(); // waits for the deletion
+      assert.deepEqual([paths.sealed, paths.blobs, paths.baseline].map((copy) => fs.existsSync(copy)), [edited, edited, edited]);
+      assert.equal(fs.readFileSync(original, 'utf8'), 'one\n');
     }
   });
 
@@ -525,6 +561,230 @@ describe('the run manager', { concurrency: true }, () => {
     assert.deepEqual([last.state().backups, env.runs()], [[], []]);
   });
 
+  const damagedSteps = (text, steps) => JSON.stringify({ ...JSON.parse(text), steps });
+  /** What can happen to `keep.json` from outside. Undefined means that the file is gone. */
+  const DAMAGE = {
+    'cut off': (text) => text.slice(0, -20),
+    empty: () => '',
+    'an empty object': () => '{}',
+    'the text null': () => 'null',
+    missing: () => undefined,
+    'a list': () => '[]',
+    'only a state': () => '{"state":"working"}',
+    'an end without a result': () => '{"state":"done"}',
+    'no steps': (text) => damagedSteps(text, []),
+    'a step without anything': (text) => damagedSteps(text, [{}]),
+    'a step that leads out of the folder': (text) => damagedSteps(text, JSON.parse(text).steps.map((step) => ({ ...step, path: '../x' }))),
+    'a step with another temporary file': (text) => damagedSteps(text, JSON.parse(text).steps.map((step) => ({ ...step, temp: 'b.txt' }))),
+  };
+  /** @returns the damaged text */
+  function damage({ journal }, kind) {
+    const text = DAMAGE[kind](fs.readFileSync(journal, 'utf8'));
+    if (text === undefined) fs.rmSync(journal);
+    else fs.writeFileSync(journal, text);
+    return text;
+  }
+  const filesIn = (folder) => Object.fromEntries(fs.readdirSync(folder).sort().map((name) => [name, fs.readFileSync(path.join(folder, name), 'utf8')]));
+
+  test('an interrupted Keep with a damaged journal blocks nothing for good: it can be closed, and the original stays', async (t) => {
+    let time = Date.now();
+    const now = () => time;
+    for (const kind of Object.keys(DAMAGE)) {
+      const env = await setUp(t, { now });
+      const { id, sealId, paths, original } = await interruptKeep(env, 'placed');
+      const text = damage(paths, kind);
+      const before = filesIn(env.project);
+      assert.equal(before['a.txt'], 'changed\n', 'the only copy of the original is in the backup');
+      for (const restart of [1, 2]) {
+        const { manager } = await env.open();
+        const { run } = manager.state();
+        assert.deepEqual([run.state, run.journal, run.backupFolder, run.destinationGone], ['keeping', 'damaged', paths.backup, undefined], `${kind}, start ${restart}`);
+        assert.match(run.problem, /does not know which of the chosen files are in your folder.*can hold the only copy/, kind);
+        assert.ok(run.problem.includes(paths.backup), kind);
+        await assert.rejects(manager.keep(id, { sealId, changes: [] }), AppError, kind);
+        await assert.rejects(manager.keep(id, { sealId, changes: [2] }), AppError, kind);
+        await assert.rejects(manager.discard(id), { code: 'busy' }, kind);
+        await assert.rejects(manager.start(env.request()), { code: 'busy' }, kind);
+        assert.equal(manager.state().run.journal, 'damaged', kind);
+        await manager.close();
+      }
+
+      const { manager } = await env.open();
+      const [result, same] = await Promise.all([manager.endKeep(id), manager.endKeep(id)]);
+      assert.equal(same, result);
+      assert.deepEqual([result.written, result.conflicts.length], [[], 1], kind);
+      assert.match(result.conflicts[0].reason, /does not know/);
+      const { run, backups } = manager.state();
+      assert.deepEqual([run.state, run.journal, run.backupFolder], ['done', 'damaged', paths.backup], kind);
+      assert.deepEqual(backups, [{ folder: paths.backup, project: env.project, deletedAt: time + 7 * DAY }], kind);
+      assert.deepEqual(filesIn(env.project), before, 'closing changes nothing in the folder of the user');
+      assert.equal(text, text === undefined ? undefined : fs.readFileSync(path.join(paths.run, 'keep-damaged.json'), 'utf8'), kind);
+      await manager.discard(id);
+      assert.equal(fs.readFileSync(original, 'utf8'), 'one\n', kind);
+      await manager.start(env.request());
+      await follow(manager);
+      await manager.discard(manager.state().run.id);
+      await manager.close();
+
+      time += 7 * DAY - 1;
+      const { manager: later } = await env.open();
+      assert.deepEqual([later.state().run, later.state().backups], [null, backups], kind);
+      assert.equal(fs.readFileSync(original, 'utf8'), 'one\n', kind);
+      await later.close();
+      time += 1;
+      await env.open();
+      assert.deepEqual(env.runs(), [], kind);
+    }
+  });
+
+  test('a damaged journal before anything was replaced: the app says that it has no originals', async (t) => {
+    for (const kind of ['cut off', 'the text null']) {
+      const env = await setUp(t);
+      const { id, paths } = await interruptKeep(env, 'journal');
+      damage(paths, kind);
+      const { manager } = await env.open();
+      const { run } = manager.state();
+      assert.deepEqual([run.state, run.journal, run.backupFolder], ['keeping', 'damaged', undefined]);
+      assert.ok(run.problem.includes(`There are no saved originals in ${paths.backup}`), run.problem);
+      await manager.endKeep(id);
+      assert.deepEqual([manager.state().run.state, manager.state().run.journal, manager.state().backups], ['done', 'damaged', []]);
+    }
+    // Without a journal and without originals nothing was replaced, and the review goes on.
+    const env = await setUp(t);
+    const { paths } = await interruptKeep(env, 'journal');
+    damage(paths, 'missing');
+    assert.equal(stateOf((await env.open()).manager), 'review');
+  });
+
+  test('a journal that only cannot be read is not called damaged: another try finishes, or the user gives it up', async (t) => {
+    for (const comesBack of [true, false]) {
+      const env = await setUp(t);
+      const { id, sealId, paths, original } = await interruptKeep(env, 'placed');
+      env.pretend({ unreadable: paths.journal });
+      const { manager } = await env.open();
+      const { run } = manager.state();
+      assert.deepEqual([run.state, run.journal, run.backupFolder], ['keeping', 'unreadable', paths.backup]);
+      for (const part of ['does not know', 'EACCES', paths.journal, paths.backup, 'try again']) assert.ok(run.problem.includes(part), `${part} in ${run.problem}`);
+      assert.doesNotMatch(run.problem, /damaged/);
+      await assert.rejects(manager.keep(id, { sealId, changes: [] }), { code: 'failed', message: /EACCES/ });
+      await assert.rejects(manager.endKeep(id), { code: 'failed', message: /EACCES/ }, 'it may be fine, so it is never replaced');
+      await assert.rejects(manager.discard(id), { code: 'busy' });
+      assert.deepEqual([stateOf(manager), manager.state().run.journal], ['keeping', 'unreadable']);
+      env.pretend({});
+      if (comesBack) {
+        assert.deepEqual(await manager.keep(id, { sealId, changes: [] }), { written: ['a.txt', 'new.txt'], conflicts: [] });
+        assert.equal(manager.state().run.journal, undefined);
+      } else {
+        fs.rmSync(paths.journal); // what the page suggests when it can never be read again
+        await assert.rejects(manager.keep(id, { sealId, changes: [] }), AppError);
+        assert.deepEqual([stateOf(manager), manager.state().run.journal], ['keeping', 'damaged']);
+        await manager.endKeep(id);
+      }
+      assert.equal(stateOf(manager), 'done');
+      assert.equal(fs.readFileSync(original, 'utf8'), 'one\n');
+      assert.deepEqual(manager.state().backups.map(({ folder }) => folder), [paths.backup]);
+    }
+  });
+
+  test('a journal that is whole again since the page looked is finished, not closed', async (t) => {
+    const env = await setUp(t);
+    const { id, sealId, paths } = await interruptKeep(env, 'placed');
+    const text = fs.readFileSync(paths.journal);
+    damage(paths, 'cut off');
+    const { manager } = await env.open();
+    fs.writeFileSync(paths.journal, text);
+    await assert.rejects(manager.endKeep(id), { code: 'busy' });
+    assert.deepEqual([stateOf(manager), manager.state().run.journal, manager.state().run.problem], ['keeping', undefined, undefined]);
+    assert.deepEqual((await manager.keep(id, { sealId, changes: [] })).written, ['a.txt', 'new.txt']);
+  });
+
+  /** The stored copy of a file that a Keep writes. */
+  const storedCopy = (paths, name) => path.join(paths.blobs, JSON.parse(fs.readFileSync(paths.seal, 'utf8')).changes.find((change) => change.path === name).hash);
+
+  test('a stored copy that is missing does not keep an interrupted Keep from being finished', async (t) => {
+    const env = await setUp(t);
+    const { id, sealId, paths, original } = await interruptKeep(env, 'placed');
+    fs.rmSync(storedCopy(paths, 'new.txt'));
+    const { manager } = await env.open();
+    const { written, conflicts } = await manager.keep(id, { sealId, changes: [] });
+    assert.deepEqual([written, conflicts], [['a.txt'], [{ path: 'new.txt', reason: 'The stored copy of this file is missing.' }]]);
+    assert.equal(stateOf(manager), 'done');
+    assert.deepEqual(filesIn(env.project), { 'a.txt': 'changed\n', 'b.txt': 'two\n' }, 'no temporary file is left');
+    assert.equal(fs.readFileSync(original, 'utf8'), 'one\n');
+    await manager.start(env.request());
+    await follow(manager);
+  });
+
+  // Every change that closing makes on the disk is one step. The app is killed before each of them.
+  for (const kind of ['cut off', 'empty', 'an empty object', 'the text null', 'missing', 'a missing stored copy']) {
+    test(`a crash before each step of closing a run never loses the original: ${kind}`, { ...posix, timeout: 120000 }, async (t) => {
+      const program = `
+        import fs from 'node:fs'; import { syncBuiltinESMExports } from 'node:module';
+        import { openManager } from ${JSON.stringify(new URL('../../src/runs/manager.mjs', import.meta.url).href)};
+        const { root, id, sealId, at, close } = JSON.parse(process.argv[1]);
+        let left = Infinity;
+        const step = () => { if (left === 0) process.kill(process.pid, 'SIGKILL'); left -= 1; };
+        const before = (target, names) => { for (const name of names) { const real = target[name].bind(target); target[name] = (...args) => { step(); return real(...args); }; } };
+        const { open } = fs.promises;
+        before(fs.promises, ['open', 'copyFile', 'rename', 'rm', 'unlink', 'mkdir', 'rmdir', 'link', 'appendFile', 'writeFile']);
+        const opened = fs.promises.open;
+        fs.promises.open = async (...args) => { const handle = await opened(...args); before(handle, ['write', 'writeFile', 'sync', 'close']); return handle; };
+        syncBuiltinESMExports();
+        const manager = await openManager({ root, version: 'test', selfTest: async () => ({ controls: {} }), engine: { killRun: async () => ({ confirmed: true }) } });
+        left = at;
+        if (close) await manager.endKeep(id); else await manager.keep(id, { sealId, changes: [] });
+        await manager.close();`;
+      const close = kind !== 'a missing stored copy';
+      const env = await setUp(t);
+      const { id, sealId, paths, original } = await interruptKeep(env, 'placed');
+      if (close) damage(paths, kind);
+      else fs.rmSync(storedCopy(paths, 'new.txt'));
+      // Every try starts from the same files.
+      const places = [paths.run, env.project].map((folder) => [folder, `${path.join(env.base, 'saved')}-${path.basename(folder)}`]);
+      for (const [folder, saved] of places) fs.cpSync(folder, saved, { recursive: true });
+      let steps = 0;
+      const outcomes = new Set();
+      for (let done = false; !done; steps += 1) {
+        for (const [folder, saved] of places) { fs.rmSync(folder, { recursive: true }); fs.cpSync(saved, folder, { recursive: true }); }
+        const child = spawn(process.execPath, ['--input-type=module', '-e', program, JSON.stringify({ root: env.root, id, sealId, at: steps, close })], { stdio: 'inherit' });
+        const [code, signal] = await new Promise((resolve) => child.once('exit', (...how) => resolve(how)));
+        done = code === 0;
+        if (!done) assert.equal(signal, 'SIGKILL', `step ${steps}`);
+        const label = `${kind}, killed before step ${steps}${done ? ', which does not exist' : ''}`;
+        // Without one the run would look as if nothing was written.
+        if (kind !== 'missing') assert.ok(fs.existsSync(paths.journal), `${label}: there is always a journal`);
+
+        // The next start either offers a way to end it, or it is over and the originals are listed.
+        for (const forced of [false, true]) {
+          // The worst that the record could say. It may still not cost the only copy of a file.
+          if (forced) fs.writeFileSync(paths.record, JSON.stringify({ ...JSON.parse(fs.readFileSync(paths.record, 'utf8')), state: 'discarding' }));
+          const { manager } = await env.open();
+          assert.equal(fs.readFileSync(original, 'utf8'), 'one\n', label);
+          const { run, backups } = manager.state();
+          if (run === null) {
+            assert.deepEqual(backups.map(({ folder }) => folder), [paths.backup], label);
+            outcomes.add('over');
+          } else {
+            assert.equal(run.state, 'keeping', label);
+            if (close) assert.deepEqual([run.journal, run.backupFolder], ['damaged', paths.backup], label);
+            await assert.rejects(manager.discard(id), { code: 'busy' }, label);
+            outcomes.add('offered');
+            if (forced) {
+              const result = await (close ? manager.endKeep(id) : manager.keep(id, { sealId, changes: [] }));
+              assert.deepEqual([result.written, result.conflicts.length], [close ? [] : ['a.txt'], 1], label);
+              assert.deepEqual([stateOf(manager), manager.state().run.backupFolder, manager.state().backups.length], ['done', paths.backup, 1], label);
+            }
+          }
+          await manager.close();
+          assert.equal(fs.readFileSync(original, 'utf8'), 'one\n', label);
+        }
+      }
+      t.diagnostic(`killed at ${steps - 1} places`);
+      assert.ok(steps > 8, 'closing has more steps than that');
+      assert.deepEqual([...outcomes].sort(), ['offered', 'over']);
+    });
+  }
+
   test('a run whose end cannot be confirmed is stuck: nothing is read, nothing else starts, Stop tries again', async (t) => {
     const env = await setUp(t);
     let ended = false;
@@ -544,8 +804,9 @@ describe('the run manager', { concurrency: true }, () => {
     await manager.stop(id);
     await follow(manager);
     // Programs that went on after the command and were ended later can leave files that are cut off.
+    // The command itself had ended before, so this does not count as a run that the user stopped.
     const { state, ending, counts, problem } = manager.state().run;
-    assert.deepEqual({ state, ending, counts }, { state: 'review', ending: 'stopped', counts: { added: 1, changed: 1 } });
+    assert.deepEqual({ state, ending, counts }, { state: 'review', ending: undefined, counts: { added: 1, changed: 1 } });
     assert.match(problem, /may be cut off/);
   });
 
@@ -708,7 +969,7 @@ describe('the run manager', { concurrency: true }, () => {
     assert.ok(events.some((event) => event.type === 'usage' && event.diskMb === 42));
   });
 
-  test('memory and processes are shown while the program runs', { timeout: 20000 }, async (t) => {
+  test('memory and processes are shown while the program runs', { timeout: SLOW * 20000 }, async (t) => {
     const env = await setUp(t);
     const { manager } = await env.open({ programs: [async ({ use }) => { use({ memoryMb: 77, processes: 3 }); await sleep(2600); }] });
     const { id } = await manager.start(env.request());
@@ -1274,6 +1535,53 @@ describe('the run manager', { concurrency: true }, () => {
     assert.deepEqual([again.state().run, env.runs()], [null, []]);
   });
 
+  test('a Discard that cannot be saved deletes nothing, and works later', async (t) => {
+    const env = await setUp(t);
+    const { manager, id } = await review(env);
+    const paths = runPaths(env.root, id);
+    env.pretend({ full: true });
+    await assert.rejects(manager.discard(id), { code: 'failed', message: /disk is full/ });
+    assert.equal(stateOf(manager), 'review');
+    assert.ok(fs.existsSync(path.join(paths.sealed, 'work', 'new.txt')) && fs.existsSync(paths.seal));
+    assert.equal((await manager.change(id, 1)).diff.kind, 'text', 'the review goes on');
+    env.pretend({});
+    // One that is on disk already goes on, also when nothing can be saved: half of it may be gone.
+    await manager.close();
+    fs.writeFileSync(paths.record, JSON.stringify({ ...JSON.parse(fs.readFileSync(paths.record, 'utf8')), state: 'discarding' }));
+    env.pretend({ full: true });
+    const { manager: again } = await env.open();
+    assert.deepEqual([again.state().run, env.runs()], [null, []]);
+  });
+
+  test('a run that failed says whether it never started, cannot be reviewed or could not be deleted', async (t) => {
+    const env = await setUp(t);
+    const replace = ({ work }) => { fs.chmodSync(path.dirname(work), 0o700); fs.renameSync(work, `${work}-old`); fs.mkdirSync(work); };
+    const { manager } = await env.open({ programs: [new EngineError('unavailable', 'No sandbox.'), replace] });
+    for (const [failure, problem] of [['start', /No sandbox/], ['review', /was replaced/]]) {
+      await manager.start(env.request());
+      await follow(manager);
+      const { run } = manager.state();
+      assert.deepEqual([run.state, run.failure], ['failed', failure]);
+      assert.match(run.problem, problem);
+    }
+    await manager.close();
+    assert.equal((await env.open()).manager.state().run.failure, 'review', 'also after a restart');
+  });
+
+  test('a Discard that fails names its own reason, also when the run was too large to review', posix, async (t) => {
+    for (const caps of [FILE_CAPS, { ...FILE_CAPS, entries: 2 }]) {
+      const env = await setUp(t);
+      const { manager, id, run } = await review(env, { caps });
+      assert.equal(run.sealId === undefined, caps !== FILE_CAPS);
+      fs.chmodSync(path.join(env.root, 'runs'), 0o755); // the deletion refuses to work here
+      await assert.rejects(manager.discard(id), { code: 'unavailable' });
+      const { state, failure, problem } = manager.state().run;
+      assert.deepEqual([state, failure], ['failed', 'discard']);
+      assert.match(problem, /^Other users can open/);
+      fs.chmodSync(path.join(env.root, 'runs'), 0o700);
+    }
+  });
+
   test('closing the app cuts sealing short, and the next start collects the changes', async (t) => {
     const env = await setUp(t);
     const many = ({ work }) => write(work, Object.fromEntries(Array.from({ length: 4000 }, (_, i) => [`n${i}`, `${i}`])));
@@ -1359,5 +1667,93 @@ describe('the run manager', { concurrency: true }, () => {
     await assert.rejects(manager.discard(id), AppError);
     await manager.stop(id);
     await follow(manager);
+  });
+
+  /** The page, the server and the manager together. Only the sandbox and the browser are stand-ins. */
+  async function openPage(t, manager) {
+    const server = await startServer({ manager, print: () => {} });
+    const page = openTab(server);
+    t.after(async () => { page.close(); await server.close(); });
+    page.$('code').value = server.newCode();
+    page.$('code').pressEnter();
+    await until(() => page.view() !== 'signin', 'signed in');
+    return page;
+  }
+  const ticks = (page) => Object.fromEntries(page.document.querySelectorAll('.file').filter((row) => row.querySelector('[data-n]'))
+    .map((row) => [row.querySelector('.path').textContent, row.querySelector('[data-n]').checked]));
+  const listed = (page) => page.$('result-lists').textContent;
+
+  test('the real page, server and manager together: from a run to Keep, and what was not ticked', async (t) => {
+    const env = await setUp(t, { files: { 'a.txt': 'one\n', 'b.txt': 'two\n', 'package.json': '{}' } });
+    const { manager } = await env.open({ programs: [({ work, print }) => {
+      edit({ work });
+      fs.rmSync(path.join(work, 'b.txt'));
+      write(work, { 'package.json': '{"scripts":{}}' });
+      print('built\n');
+    }] });
+    const page = await openPage(t, manager);
+    page.$('source-path').value = env.project;
+    page.$('command').value = 'build';
+    page.$('start').click();
+    await until(() => page.view() === 'review' && Object.keys(ticks(page)).length === 4, 'the review');
+    await until(() => /built/.test(page.text('review-output')), 'the output');
+    assert.deepEqual(ticks(page), { 'package.json': false, 'a.txt': true, 'b.txt': true, 'new.txt': true });
+    assert.equal(page.text('keep-count'), '3 files are ticked.');
+    assert.equal(page.text('keep-rest'), '1 change is not ticked. It is deleted with the copy once the ticked files are kept.');
+    const { id } = manager.state().run;
+    page.$('keep').click();
+    await until(() => page.view() === 'result', 'the result');
+    assert.equal(page.text('result-title'), 'The changes are in your folder');
+    assert.equal(page.text('result-text'), '2 files written and 1 file deleted in your folder.');
+    assert.equal(page.text('result-rest'), '1 change was not ticked. It is deleted with the copy.');
+    assert.deepEqual(filesIn(env.project), { 'a.txt': 'changed\n', 'new.txt': 'new\n', 'package.json': '{}' });
+    const { backup, sealed } = runPaths(env.root, id);
+    assert.ok(page.text('result-backup').endsWith(backup));
+    assert.equal(page.shows('result-copy'), false);
+    await until(() => !fs.existsSync(sealed), 'the copy is deleted');
+    page.$('again').click();
+    await until(() => page.view() === 'setup', 'the start page');
+    assert.ok(page.$('view-setup').textContent.includes(backup), 'the originals are listed');
+  });
+
+  test('the real page, server and manager together: an interrupted Keep that can only be closed', async (t) => {
+    const env = await setUp(t);
+    const { paths, original } = await interruptKeep(env, 'placed');
+    damage(paths, 'the text null');
+    const { manager } = await env.open();
+    const page = await openPage(t, manager);
+    assert.equal(page.text('result-title'), 'Keeping files was interrupted');
+    assert.match(page.text('result-text'), /does not know which of the chosen files.*You can only close this run/);
+    assert.ok(page.text('result-text').includes(paths.backup));
+    assert.doesNotMatch(page.text('result-text'), /can finish/);
+    assert.equal(page.text('again'), 'Close this run');
+    page.$('again').click();
+    await until(() => page.text('result-title') === 'The run is closed', 'the run is closed');
+    assert.match(page.text('result-text'), /does not know which of the chosen files/);
+    assert.equal(listed(page), '');
+    assert.ok(page.text('result-backup').endsWith(paths.backup));
+    assert.ok(page.text('result-copy').endsWith(path.join(paths.sealed, 'work')));
+    page.$('again').click();
+    await until(() => page.view() === 'setup', 'the start page');
+    assert.ok(page.$('view-setup').textContent.includes(paths.backup));
+    assert.equal(fs.readFileSync(original, 'utf8'), 'one\n');
+  });
+
+  test('the real page, server and manager together: a missing stored copy is the reason that is given, before and after a change', async (t) => {
+    for (const [when, view] of [['backed-up', 'review'], ['announced', 'result']]) {
+      const env = await setUp(t);
+      const { paths, original } = await interruptKeep(env, when, [1]);
+      fs.rmSync(storedCopy(paths, 'a.txt'));
+      const { manager } = await env.open();
+      const page = await openPage(t, manager);
+      assert.equal(page.text('again'), 'Finish');
+      page.$('again').click();
+      await until(() => /The stored copy of this file is missing/.test(page.$(`view-${view}`).textContent), 'the reason');
+      const text = page.$(`view-${view}`).textContent;
+      assert.doesNotMatch(text, /in the way|have changed/);
+      assert.equal(stateOf(manager), view === 'review' ? 'review' : 'done');
+      assert.equal(fs.readFileSync(path.join(env.project, 'a.txt'), 'utf8'), 'one\n');
+      assert.equal(fs.existsSync(original), when === 'announced');
+    }
   });
 });
