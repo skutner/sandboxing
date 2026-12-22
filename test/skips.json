@@ -13,7 +13,8 @@
     "test/unit/keep.test.mjs": [
       "names that differ only by case collide only on a disk that ignores case",
       "a full disk stops Keep cleanly, and it can be finished later",
-      "works on a disk without hard links"
+      "works on a disk without hard links",
+      "a new folder with an accented name works on a disk that stores it differently"
     ],
     "test/unit/state-root.test.mjs": [
       "deletes files with macOS flags and access rules"
@@ -50,7 +51,10 @@
       "names that differ only by case are both copied when the disk can hold both",
       "does not cross to another disk",
       "stops when asked",
-      "a GitHub baseline stores every file, also risky and secret-looking ones"
+      "a GitHub baseline stores every file, also risky and secret-looking ones",
+      "a folder that is swapped for a link while it is listed is not read",
+      "a stored copy that was cut short by a power failure is replaced",
+      "stops before the disk is full, and at a limit in bytes"
     ],
     "test/unit/disk.test.mjs": [
       "counts growth only, and reports going over once",
@@ -58,7 +62,8 @@
       "stops at too many entries and at too little free space",
       "does not count what a link leads to",
       "is silent after stop, also in the middle of a count",
-      "stops when a part of the folder stays hidden, but not when it happens once"
+      "stops when a part of the folder stays hidden, but not when it happens once",
+      "a folder that is swapped for a link while it is counted does not count"
     ],
     "test/unit/keep.test.mjs": [
       "writes the chosen changes and only those, and backs up the originals",
@@ -78,7 +83,14 @@
       "names that differ only by case collide only on a disk that ignores case",
       "a full disk stops Keep cleanly, and it can be finished later",
       "works on a disk without hard links",
-      "a folder project cannot be written over the state root"
+      "a folder project cannot be written over the state root",
+      "a new folder with an accented name works on a disk that stores it differently",
+      "a claimed file that the user fills is left alone",
+      "a crash after each step can be finished, without hard links",
+      "a destination that became a link is not written to, and works again when it is back",
+      "a file that appears at the last moment is never overwritten, without hard links",
+      "a run with an unfinished Keep cannot be deleted",
+      "an empty file of the user is never taken for our own"
     ],
     "test/unit/macos.test.mjs": [
       "only processes that carry the marker are selected",
@@ -106,7 +118,11 @@
       "links are listed, never followed and never keepable",
       "over a cap only Discard is left",
       "a path too long for the system is listed",
-      "the id covers everything that is reviewed"
+      "the id covers everything that is reviewed",
+      "a Git repository without a .git folder is flagged",
+      "a change that cannot be viewed is flagged",
+      "a sparse file, or too little free space, leaves only Discard",
+      "many large source files are flagged without comparing them all"
     ],
     "test/unit/state-root.test.mjs": [
       "is created private, and opens again",
@@ -118,7 +134,9 @@
       "refuses everything that is not a run inside a state root",
       "deletes folders without permissions and paths too long for Node",
       "deletes files with macOS flags and access rules",
-      "are copied once, and replaced when anything differs"
+      "are copied once, and replaced when anything differs",
+      "`box` gets a new name first, and run.json goes last",
+      "never deletes through a folder that is swapped at the worst moment"
     ],
     "test/sandbox/limits.test.mjs": [
       "a very long command works"

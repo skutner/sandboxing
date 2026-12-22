@@ -5,11 +5,13 @@ import { createHash } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import { AppError } from '../contracts.mjs';
-import { byPath, clearPartialBlobs, explain, lstatOrNull, readJson, snapshot, writeJson } from './files.mjs';
-import { risksOf } from './risky.mjs';
+import { MAX_LINES, diffOf } from './diff.mjs';
+import { byPath, clearPartialBlobs, explain, lstatOrNull, readJson, runAll, snapshot, writeJson } from './files.mjs';
+import { NOT_SHOWN, TURNED_BINARY, folderOfHead, looksLikeSource, repositoryRisk, risksOf } from './risky.mjs';
 import { checkIdentities, unlockBox } from './state-root.mjs';
 
 const LINKS_STAY = 'Links are never kept.';
+const MAX_COMPARED = 128 * 1048576; // bytes of source code; a hostile project can make each comparison slow
 
 /** The id of a seal covers everything a person reviews and everything Keep acts on. */
 export function sealIdOf({ sourceKind, changes, skipped, tooLarge }) {
@@ -32,14 +34,19 @@ async function moveAway(paths, identities) {
   await checkIdentities(paths, identities, paths.sealed);
 }
 
-/** Compares the sealed tree with the baseline. */
+/**
+ * Compares the sealed tree with the baseline. `unsure` holds the paths and sizes of the
+ * changes that a diff may not be able to show; see flagHidden(). It leaves out all others, because comparing
+ * every changed file of a large project would take minutes.
+ */
 function compare(baseline, found, github) {
   const files = new Map(baseline.files.map((file) => [file.path, file]));
   const links = new Map(baseline.links.map((link) => [link.path, link.target]));
   const seen = new Set();
+  const unsure = new Map();
   const changes = [];
 
-  for (const { path: name, hash, size, executable, program } of found.files) {
+  for (const { path: name, hash, size, executable, program, text } of found.files) {
     seen.add(name);
     const old = files.get(name);
     const wasLink = links.has(name);
@@ -49,6 +56,11 @@ function compare(baseline, found, github) {
     // In the user's folder this path is still a link, and Keep never touches links.
     if (wasLink && !github) Object.assign(change, { keepable: false, reason: `It replaced a link. ${LINKS_STAY}` });
     changes.push(change);
+    if (kind === 'unchanged') continue;
+    // A diff always fits when both sides together have fewer bytes than it may have lines.
+    const mayBeCut = looksLikeSource(name) && (!text || size + (old?.size ?? 0) >= MAX_LINES);
+    // A new file that is flagged already needs no second look.
+    if (old ? !text || mayBeCut : mayBeCut && change.risks.length === 0) unsure.set(name, size + (old?.size ?? 0));
   }
   for (const { path: name, target } of found.links) {
     seen.add(name);
@@ -82,7 +94,35 @@ function compare(baseline, found, github) {
       risks: risksOf(link.path), keepable: false, reason: `A link to "${link.target}". ${LINKS_STAY}`,
     });
   }
-  return changes.sort(byPath).map((change, i) => ({ n: i + 1, ...change }));
+
+  // Git's settings can be changed next to a HEAD that was there before and is not in this list.
+  const heads = new Set([...found.files, ...found.links, ...baseline.files, ...baseline.links].map((entry) => folderOfHead(entry.path)).filter((folder) => folder !== null));
+  for (const change of changes) change.risks = [...new Set([...change.risks, ...repositoryRisk(change.path, heads)])];
+  return { changes: changes.sort(byPath).map((change, i) => ({ n: i + 1, ...change })), unsure };
+}
+
+/**
+ * Adds a risk where a person cannot see what they would keep: text that became binary, and
+ * source code whose diff is cut or missing. After a lot of large source files the rest is
+ * flagged without a comparison.
+ */
+async function flagHidden(paths, { changes, unsure }, signal) {
+  const candidates = [];
+  let compared = 0;
+  for (const change of changes) {
+    if (!unsure.has(change.path)) continue;
+    if (looksLikeSource(change.path)) compared += Math.min(unsure.get(change.path), 2 * 1048576);
+    if (looksLikeSource(change.path) && compared > MAX_COMPARED) change.risks.push(NOT_SHOWN);
+    else candidates.push(change);
+  }
+  await runAll(candidates, async (change) => {
+    signal?.throwIfAborted();
+    const diff = await diffOf({ paths, change });
+    if (diff.complete) return;
+    const wasText = change.before !== null && (await diffOf({ paths, change: { kind: 'deleted', hash: null, before: change.before } })).kind !== 'binary';
+    if (diff.kind === 'binary' && wasText) change.risks.push(TURNED_BINARY);
+    if (looksLikeSource(change.path)) change.risks.push(NOT_SHOWN);
+  }, 8);
 }
 
 /**
@@ -90,10 +130,13 @@ function compare(baseline, found, github) {
  * any step, call it again: a finished seal is returned as it was saved.
  * @param {{ paths: import('../contracts.mjs').RunPaths, identities: object,
  *   baseline: import('../contracts.mjs').Manifest, sourceKind: 'folder' | 'github',
- *   signal?: AbortSignal, caps?: object }} request
+ *   signal?: AbortSignal, caps?: object, maxBytes?: number, minFreeMb?: number }} request
+ *   `maxBytes`: the most the project may hold now, which is the size of the baseline plus the
+ *   disk limit of the run. A sparse file takes no space until it is read, and then all of it.
+ *   Over `maxBytes`, or with less than `minFreeMb` (1024) left on the disk, the seal is `tooLarge`.
  * @returns {Promise<import('../contracts.mjs').Seal & { sourceKind: string }>}
  */
-export async function seal({ paths, identities, baseline, sourceKind, signal, caps }) {
+export async function seal({ paths, identities, baseline, sourceKind, signal, caps, maxBytes, minFreeMb }) {
   if (sourceKind !== 'folder' && sourceKind !== 'github') throw new AppError('failed', 'The kind of project is not known.');
   const saved = await readJson(paths.seal);
   if (saved !== null) {
@@ -105,13 +148,15 @@ export async function seal({ paths, identities, baseline, sourceKind, signal, ca
     await clearPartialBlobs(paths);
     let found = null;
     try {
-      found = await snapshot(path.join(paths.sealed, 'work'), { paths, caps, signal });
+      found = await snapshot(path.join(paths.sealed, 'work'), { paths, caps, maxBytes, minFreeMb, signal });
     } catch (error) {
       if (error.code !== 'too-large') throw error;
     }
+    const compared = found ? compare(baseline, found, sourceKind === 'github') : { changes: [], unsure: new Map() };
+    await flagHidden(paths, compared, signal);
     const content = {
       sourceKind,
-      changes: found ? compare(baseline, found, sourceKind === 'github') : [],
+      changes: compared.changes,
       skipped: found?.skipped ?? [],
       tooLarge: found === null,
     };

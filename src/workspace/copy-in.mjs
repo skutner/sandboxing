@@ -8,7 +8,7 @@ import { AppError } from '../contracts.mjs';
 import {
   Unreadable, big, blobPath, byPath, contains, explain, inside, linkTarget, snapshot, storeFile, walk, writeJson,
 } from './files.mjs';
-import { foldName } from './risky.mjs';
+import { foldName, looksLikeSource } from './risky.mjs';
 
 const windows = process.platform === 'win32';
 const badSource = (message) => new AppError('bad-request', message, { field: 'source' });
@@ -39,15 +39,29 @@ async function checkSource(source, root) {
 
 /** Git's own data and files that usually hold passwords. Case and Unicode form do not matter. */
 export function isHeldBackName(name) {
-  const folded = foldName(name);
+  // A backup holds the same secret as the file it was made from.
+  const folded = foldName(name).replace(/((\.(bak|old|orig|save|backup|copy)|~| copy)( ?\d+)?)+$/, '');
   if (folded === '.git' || ['.npmrc', '.pypirc', '.netrc', '_netrc', '.git-credentials'].includes(folded)) return true;
   if (folded.startsWith('.env')) return !/[._-](example|sample|template|dist)$/.test(folded);
-  return /^id_(rsa|dsa|ecdsa|ed25519)(_sk)?$|\.(pem|key|p12|pfx|ppk|jks|keystore)$/.test(folded);
+  if (folded.endsWith('.env')) return !/(^|[._-])(example|sample|template|dist)\.env$/.test(folded);
+  // Keys are often kept as id_rsa_work or id_rsa.2024. Public keys, notes and code are not secret.
+  if (/^id_(rsa|dsa|ecdsa|ed25519)(?![a-z0-9])/.test(folded)) return !/\.(pub|md)$/.test(folded) && !looksLikeSource(folded);
+  return /\.(pem|key|p12|pfx|ppk|jks|keystore)$|\.tfstate(\.|$)/.test(folded);
 }
 
-/** A private key under any other name. */
+/**
+ * A private key under any other name, also as a text inside JSON, as in the key files of cloud
+ * services. Inside JSON the key itself must follow, so a text that only names the header passes.
+ */
 export function holdsPrivateKey(start) {
-  return /^\s*(-----BEGIN [A-Z0-9 ]*PRIVATE KEY|PuTTY-User-Key-File)/.test(start.subarray(0, 4096).toString('latin1'));
+  const text = start.subarray(0, 4096).toString('latin1').replace(/^\u00EF\u00BB\u00BF/, '');
+  if (/^\s*(-----BEGIN [A-Z0-9 ]*PRIVATE KEY|PuTTY-User-Key-File)/.test(text)) return true;
+  return /^\s*[{[]/.test(text) && /"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:\\r|\\n)+(?:Proc-Type|[A-Za-z0-9+/=]{3,}(?:["\\]|$))/.test(text);
+}
+
+/** Yarn's settings file is ordinary, except with a password in it instead of a variable's name. */
+export function holdsYarnToken(name, start) {
+  return foldName(name) === '.yarnrc.yml' && /^\s*["']?npmAuth(Token|Ident)["']?\s*:\s*["']?(?!\$\{)[^\s"'#]/m.test(start.toString('latin1'));
 }
 
 /**
@@ -76,12 +90,12 @@ async function clash(destination, relative) {
 /**
  * Copies a folder into `work`. Not repeatable: on an error, remove the run.
  * @param {{ source: import('../contracts.mjs').Source, paths: import('../contracts.mjs').RunPaths,
- *   signal?: AbortSignal, caps?: object }} request
+ *   signal?: AbortSignal, caps?: object, minFreeMb?: number }} request
  * @returns {Promise<{ baseline: import('../contracts.mjs').Manifest,
  *   skipped: import('../contracts.mjs').Skipped[], heldBack: string[] }>}
  *   `baseline` is also saved at `paths.baseline`
  */
-export async function copyIn({ source, paths, signal, caps }) {
+export async function copyIn({ source, paths, signal, caps, minFreeMb }) {
   const from = await checkSource(source, paths.root);
   const files = [];
   const folders = [];
@@ -105,6 +119,7 @@ export async function copyIn({ source, paths, signal, caps }) {
   try {
     skipped.push(...(await walk(from, {
       caps,
+      minFreeMb,
       signal,
       async visit({ path: relative, full, kind, stat, budget }) {
         if (isHeldBackName(path.basename(full))) {
@@ -115,7 +130,7 @@ export async function copyIn({ source, paths, signal, caps }) {
           await place(relative, (destination) => fs.mkdir(destination, { mode: 0o700 }));
           folders.push(relative);
         } else if (kind === 'file') {
-          const stored = await storeFile({ full, stat, paths, budget, signal, holdBack: holdsPrivateKey });
+          const stored = await storeFile({ full, stat, paths, budget, signal, holdBack: (start) => holdsPrivateKey(start) || holdsYarnToken(path.basename(full), start) });
           if (stored === null) {
             heldBack.push(relative);
             return false;
@@ -156,12 +171,13 @@ export async function copyIn({ source, paths, signal, caps }) {
 
 /**
  * Records a project that was extracted straight into `work`. Every file is stored.
- * Call it only after `killRun` confirmed that extraction has ended.
+ * Call it only after `killRun` confirmed that extraction has ended. Throws `too-large` over a
+ * cap, over `maxBytes`, or with less than `minFreeMb` (1024) left on the disk.
  * @returns {Promise<{ baseline: import('../contracts.mjs').Manifest, skipped: import('../contracts.mjs').Skipped[] }>}
  */
-export async function readBaseline({ paths, signal, caps }) {
+export async function readBaseline({ paths, signal, caps, maxBytes, minFreeMb }) {
   try {
-    const { files, links, folders, skipped } = await snapshot(paths.work, { paths, caps, signal });
+    const { files, links, folders, skipped } = await snapshot(paths.work, { paths, caps, maxBytes, minFreeMb, signal });
     const baseline = { files: files.map(({ path: name, hash, size, executable }) => ({ path: name, hash, size, executable })), links, folders };
     await writeJson(paths.baseline, baseline);
     return { baseline, skipped };

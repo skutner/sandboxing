@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -14,7 +15,7 @@ process.env.HOME = HOME;
 process.env.USERPROFILE = HOME;
 process.on('exit', () => fs.rmSync(HOME, { recursive: true, force: true }));
 
-const { copyIn, isContainedLink, isHeldBackName, readBaseline } = await import('../../src/workspace/copy-in.mjs');
+const { copyIn, holdsPrivateKey, holdsYarnToken, isContainedLink, isHeldBackName, readBaseline } = await import('../../src/workspace/copy-in.mjs');
 const { Unreadable, decodeName, storeFile } = await import('../../src/workspace/files.mjs');
 const { createRunFolders, openStateRoot } = await import('../../src/workspace/state-root.mjs');
 
@@ -44,6 +45,17 @@ async function setUp(t, files = {}, base = tempFolder(t)) {
   const { root } = await openStateRoot({ base });
   const { paths } = await createRunFolders(root, randomBytes(8).toString('hex'));
   return { base, project, paths, copy: (more) => copyIn({ source: { kind: 'folder', path: project }, paths, ...more }) };
+}
+
+/**
+ * Replaces one file system call for a test, to make something happen at an exact moment.
+ * Only used in groups that run one test after another.
+ */
+function patch(t, name, make) {
+  const real = fs.promises[name];
+  fs.promises[name] = make(real);
+  syncBuiltinESMExports();
+  t.after(() => { fs.promises[name] = real; syncBuiltinESMExports(); });
 }
 
 const everyBlob = (paths) => fs.readdirSync(paths.blobs).map((name) => ({ name, data: fs.readFileSync(path.join(paths.blobs, name)) }));
@@ -175,21 +187,66 @@ describe('copy-in', { concurrency: true }, () => {
   test('holds back Git data and secrets, and stores none of their contents', posix, async (t) => {
     const secrets = {
       '.git/config': 'S3CRET', 'lib/.git': 'gitdir: S3CRET', 'other/.GIT/HEAD': 'S3CRET', '.env': 'S3CRET', 'a/.env.local': 'S3CRET', 'b/.ENV': 'S3CRET',
+      'prod.env': 'S3CRET', 'infra/x.tfstate': 'S3CRET', '.yarnrc.yml': 'npmAuthToken: S3CRET', 'cloud.json': '{"private_key":"-----BEGIN PRIVATE KEY-----\\nS3CRET\\n"}',
       '.envrc': 'S3CRET', '.npmrc': 'S3CRET', '.pypirc': 'S3CRET', '.netrc': 'S3CRET', 'id_rsa': 'S3CRET', 'c/id_ed25519': 'S3CRET', 'tls/server.pem': 'S3CRET',
       'tls/server.KEY': 'S3CRET', 'deploy': '-----BEGIN OPENSSH PRIVATE KEY-----\nS3CRET\n',
     };
     const kept = { '.env.example': 'A=', 'a/.env.local.sample': 'A=', '.gitignore': 'x', 'id_rsa.pub': 'public', 'keys.md': 'text about -----BEGIN PRIVATE KEY-----', '.environment/x': 'S' };
     const { paths, copy } = await setUp(t, { ...secrets, ...kept });
     const { baseline, heldBack } = await copy();
-    assert.deepEqual(heldBack, ['.env', '.environment', '.envrc', '.git', '.netrc', '.npmrc', '.pypirc', 'a/.env.local', 'b/.ENV', 'c/id_ed25519', 'deploy', 'id_rsa', 'lib/.git', 'other/.GIT', 'tls/server.KEY', 'tls/server.pem']);
+    assert.deepEqual(heldBack, ['.env', '.environment', '.envrc', '.git', '.netrc', '.npmrc', '.pypirc', '.yarnrc.yml', 'a/.env.local', 'b/.ENV', 'c/id_ed25519', 'cloud.json', 'deploy', 'id_rsa', 'infra/x.tfstate', 'lib/.git', 'other/.GIT', 'prod.env', 'tls/server.KEY', 'tls/server.pem']);
     assert.deepEqual(names(baseline.files), ['.env.example', '.gitignore', 'a/.env.local.sample', 'id_rsa.pub', 'keys.md']);
     for (const { data } of everyBlob(paths)) assert.ok(!data.includes('S3CRET'));
     for (const name of heldBack) assert.ok(!fs.existsSync(path.join(paths.work, name)), name);
   });
 
   test('folds names before deciding what to hold back', () => {
-    for (const name of ['.git', '.GIT', '.gi\u200Ct', '.git.', '.git ', '.Env', '.ENV.production', 'ID_RSA', 'x.Pem']) assert.ok(isHeldBackName(name), JSON.stringify(name));
-    for (const name of ['.gitignore', '.github', 'git', 'environment', '.env.example', '.ENV.Sample', 'id_rsa.pub', 'monkey']) assert.ok(!isHeldBackName(name), JSON.stringify(name));
+    for (const name of ['.git', '.GIT', '.gi\u200Ct', '.git.', '.git ', '.Env', '.ENV.production', 'ID_RSA', 'x.Pem',
+      'prod.env', 'app.production.env', 'terraform.tfstate', 'x.tfstate.backup', '.terraform.tfstate.lock.info', '.npmrc.bak', '.env.old', 'server.pem.bak', 'tls.key~',
+      'id_rsa.bak', 'id_rsa.old', 'id_rsa~', 'id_rsa copy', 'id_rsa copy 2', 'id_rsa_work', 'id_ed25519-2024', 'id_ecdsa_sk', 'id_rsa.backup.2']) assert.ok(isHeldBackName(name), JSON.stringify(name));
+    for (const name of ['.gitignore', '.github', 'git', 'environment', '.env.example', '.ENV.Sample', 'id_rsa.pub', 'monkey',
+      'example.env', 'app.example.env', 'environment.md', 'id_rsa.md', 'id_rsa_test.go', 'id_rsafoo', 'id_rsa_work.pub', 'tfstate.go', 'README.bak', '.yarnrc.yml']) assert.ok(!isHeldBackName(name), JSON.stringify(name));
+  });
+
+  test('finds a private key inside JSON, but not a text that mentions one', () => {
+    const pem = '-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBg==\n-----END PRIVATE KEY-----\n';
+    const json = (value) => Buffer.from(JSON.stringify(value, null, 2));
+    for (const start of [
+      json({ type: 'service_account', private_key: pem }), json({ key: pem.replaceAll('PRIVATE', 'RSA PRIVATE').replaceAll('\n', '\r\n') }), json([pem]), json({ private_key: '-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----\n' }),
+      json({ key: '-----BEGIN EC PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\n' }), Buffer.concat([Buffer.from('\uFEFF'), json({ pem })]), Buffer.from(`\uFEFF${pem}`),
+      Buffer.from(JSON.stringify({ private_key: pem })), json({ key: '-----BEGIN PGP PRIVATE KEY BLOCK-----\nlQOYBF' }),
+    ]) assert.ok(holdsPrivateKey(start), start.toString());
+    for (const text of [
+      `# Keys\nA key starts with -----BEGIN PRIVATE KEY-----`, `const PEM = "${pem.replaceAll('\n', '\\n')}";`, '{ "help": "It starts with -----BEGIN PRIVATE KEY-----" }',
+      '{ "header": "-----BEGIN PRIVATE KEY-----" }', '{ "example": "-----BEGIN PRIVATE KEY-----\\n...\\n-----END PRIVATE KEY-----" }', '{ "example": "-----BEGIN PRIVATE KEY-----\\nYOUR_KEY_HERE\\n" }',
+      '{ "key": "-----BEGIN PUBLIC KEY-----\\nMIIEvQIBADANBg==" }',
+    ]) assert.ok(!holdsPrivateKey(Buffer.from(text)), text);
+  });
+
+  test('holds back Yarn settings only when they contain a password', () => {
+    const holds = (text, name = '.yarnrc.yml') => holdsYarnToken(name, Buffer.from(text));
+    for (const text of ['npmAuthToken: "npm_abc"', 'npmScopes:\n  me:\n    npmAuthToken: abc', "npmAuthIdent: 'user:pass'", '"npmAuthToken": x']) assert.ok(holds(text), text);
+    for (const text of ['nodeLinker: node-modules', 'npmAuthToken: "${NPM_TOKEN}"', 'npmAuthToken: ${NPM_TOKEN:-none}', '# npmAuthToken: abc', 'npmAuthToken:', 'npmAlwaysAuth: true']) assert.ok(!holds(text), text);
+    assert.ok(!holds('npmAuthToken: abc', 'notes.yml'));
+  });
+
+  test('a stored copy that was cut short by a power failure is replaced', posix, async (t) => {
+    const { paths, copy } = await setUp(t, { a: 'the whole text' });
+    const blob = path.join(paths.blobs, sha('the whole text'));
+    fs.writeFileSync(blob, 'the who');
+    await copy();
+    assert.equal(fs.readFileSync(blob, 'utf8'), 'the whole text');
+    assert.equal(fs.readFileSync(path.join(paths.work, 'a'), 'utf8'), 'the whole text');
+  });
+
+  test('stops before the disk is full, and at a limit in bytes', posix, async (t) => {
+    const { copy } = await setUp(t, { a: '12345' });
+    await assert.rejects(copy({ minFreeMb: Number.MAX_SAFE_INTEGER }), { code: 'too-large', message: /free disk space/ });
+    const { paths } = await setUp(t);
+    write(paths.work, { a: '12345', b: '12345' });
+    await assert.rejects(readBaseline({ paths, minFreeMb: Number.MAX_SAFE_INTEGER }), { code: 'too-large', message: /free disk space/ });
+    await assert.rejects(readBaseline({ paths, maxBytes: 9 }), { code: 'too-large' });
+    assert.equal((await readBaseline({ paths, maxBytes: 10 })).baseline.files.length, 2);
   });
 
   test('stops at each cap, and accepts a project exactly at the cap', posix, async (t) => {
@@ -282,7 +339,7 @@ describe('copy-in, on other disks', () => {
     const disk = process.platform === 'darwin' ? caseSensitiveDisk(t) : null;
     try {
       const { paths, copy } = await setUp(t, { 'src/Read.me': '1', 'src/READ.ME': '2' }, disk?.mount);
-      assert.deepEqual(names((await copy()).baseline.files), ['src/READ.ME', 'src/Read.me']);
+      assert.deepEqual(names((await copy({ minFreeMb: 0 })).baseline.files), ['src/READ.ME', 'src/Read.me']);
       assert.equal(fs.readFileSync(path.join(paths.work, 'src/READ.ME'), 'utf8'), '2');
     } finally {
       disk?.detach();
@@ -301,5 +358,25 @@ describe('copy-in, on other disks', () => {
     } finally {
       detach();
     }
+  });
+});
+
+describe('copy-in, when something changes in between', () => {
+  test('a folder that is swapped for a link while it is listed is not read', posix, async (t) => {
+    const { base, project, copy } = await setUp(t, { 'dir/a': 'x', b: 'x' });
+    write(base, { 'private/PRIVATE-NAME': 'SECRET' });
+    let swapped = false;
+    patch(t, 'opendir', (real) => (folder, ...rest) => {
+      if (String(folder) === path.join(project, 'dir') && !swapped) {
+        swapped = true;
+        fs.renameSync(path.join(project, 'dir'), path.join(base, 'moved'));
+        fs.symlinkSync(path.join(base, 'private'), path.join(project, 'dir'));
+      }
+      return real(folder, ...rest);
+    });
+    const { baseline, skipped } = await copy();
+    assert.ok(swapped);
+    assert.deepEqual(names(baseline.files), ['b']);
+    assert.deepEqual(names(skipped), ['dir']); // and not the names of the files behind the link
   });
 });

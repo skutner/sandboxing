@@ -185,6 +185,17 @@ export async function clearPartialBlobs(paths) {
   }
 }
 
+const ROOM_CHECK_BYTES = 16 * 1048576;
+
+/** Stops before the disk is full. Asks the disk again after every few megabytes of blobs. */
+async function requireRoom(paths, budget, bytes) {
+  budget.unchecked = (budget.unchecked ?? ROOM_CHECK_BYTES) + bytes;
+  if (budget.unchecked < ROOM_CHECK_BYTES) return;
+  budget.unchecked = 0;
+  const disk = await fs.statfs(paths.blobs);
+  if (disk.bavail * disk.bsize < (budget.minFree ?? 0)) throw new AppError('too-large', 'There is too little free disk space to store the files of this project.');
+}
+
 function tooLarge(what) {
   return new AppError('too-large', `The project is too large: ${what}.`);
 }
@@ -194,7 +205,8 @@ function tooLarge(what) {
  * right even when something keeps writing to the file.
  * @param {{ full: string, stat: import('node:fs').BigIntStats, paths: object, budget: object,
  *   signal?: AbortSignal, holdBack?: (start: Buffer) => boolean }} request
- * @returns {Promise<{ hash: string, size: number, executable: boolean, program: string | null } | null>}
+ * @returns {Promise<{ hash: string, size: number, executable: boolean, program: string | null, text: boolean } | null>}
+ *   `text`: all of it is valid UTF-8 without a zero byte.
  *   null when `holdBack` refused the content; nothing was stored then
  */
 export async function storeFile({ full, stat, paths, budget, signal, holdBack }) {
@@ -204,9 +216,13 @@ export async function storeFile({ full, stat, paths, budget, signal, holdBack })
   try {
     // A quick answer for huge files. The count below is what the cap really rests on.
     if (budget.bytes + Number(opened.size) > budget.caps.bytes) throw tooLarge('it holds too many bytes');
+    await requireRoom(paths, budget, 4096); // even an empty file takes some space
     const hash = createHash('sha256');
     let size = 0;
     let program = null;
+    let text = true;
+    const decoder = new TextDecoder('utf-8', { fatal: true });
+    const isText = (step) => { try { step(); return true; } catch { return false; } };
     for await (const bytes of bytesOf(handle, opened.size)) {
       signal?.throwIfAborted();
       if (size === 0) {
@@ -216,7 +232,9 @@ export async function storeFile({ full, stat, paths, budget, signal, holdBack })
       size += bytes.length;
       budget.bytes += bytes.length;
       if (budget.bytes > budget.caps.bytes) throw tooLarge('it holds too many bytes');
+      await requireRoom(paths, budget, bytes.length);
       hash.update(bytes);
+      text &&= !bytes.includes(0) && isText(() => decoder.decode(bytes, { stream: true }));
       target ??= await fs.open(partial, 'wx', 0o600);
       await writeAll(target, bytes);
     }
@@ -229,7 +247,7 @@ export async function storeFile({ full, stat, paths, budget, signal, holdBack })
     if (stored?.isFile() && stored.size === BigInt(size)) await fs.unlink(partial);
     else await fs.rename(partial, blob);
     target = undefined;
-    return { hash: name, size, executable: !windows && (opened.mode & 0o111n) !== 0n, program };
+    return { hash: name, size, executable: !windows && (opened.mode & 0o111n) !== 0n, program, text: text && isText(() => decoder.decode()) };
   } finally {
     await handle.close();
     if (target) {
@@ -291,17 +309,19 @@ export function decodeName(bytes) {
  * @param {string} top a real folder
  * @param {object} options
  * @param {typeof FILE_CAPS} [options.caps]
+ * @param {number} [options.maxBytes] a lower limit than `caps.bytes` for this walk
+ * @param {number} [options.minFreeMb] storing files stops when the disk has less than this left
  * @param {AbortSignal} [options.signal]
  * @param {(entry: { path: string, full: string, kind: 'folder' | 'file' | 'link', stat: object, budget: object })
  *   => Promise<boolean | void>} options.visit `false` for a folder means: do not look inside.
  *   An `Unreadable` error lists the entry as skipped.
  * @returns {Promise<{ path: string, reason: string }[]>} what was skipped; the path '' is `top` itself
  */
-export async function walk(top, { caps = FILE_CAPS, signal, visit }) {
+export async function walk(top, { caps = FILE_CAPS, maxBytes = Infinity, minFreeMb = 1024, signal, visit }) {
   const root = path.join(await fs.realpath(path.dirname(top)), path.basename(top));
   const rootStat = await fs.lstat(root, big);
   if (!rootStat.isDirectory()) throw new AppError('failed', 'The project folder is not a real folder.');
-  const budget = { entries: 0, bytes: 0, caps };
+  const budget = { entries: 0, bytes: 0, caps: { ...caps, bytes: Math.min(caps.bytes, maxBytes) }, minFree: minFreeMb * 1048576 };
   const skipped = [];
 
   await runAll([{ path: '', full: root, depth: 0 }], async (item, add) => {
@@ -339,14 +359,16 @@ export async function linkTarget(full) {
 /**
  * Stores every file under `top` as a blob and describes the whole tree.
  * @returns {Promise<{ files: object[], links: object[], folders: string[], skipped: object[] }>}
- *   Files also carry `program`: what their first bytes say they are.
+ *   Files also carry `program` and `text`, as `storeFile` returns them.
  */
-export async function snapshot(top, { paths, caps, signal }) {
+export async function snapshot(top, { paths, caps, maxBytes, minFreeMb, signal }) {
   const files = [];
   const links = [];
   const folders = [];
   const skipped = await walk(top, {
     caps,
+    maxBytes,
+    minFreeMb,
     signal,
     async visit({ path: name, full, kind, stat, budget }) {
       if (kind === 'folder') folders.push(name);

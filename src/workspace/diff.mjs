@@ -7,7 +7,7 @@ import { blobPath } from './files.mjs';
 
 const MAX_INPUT = 1048576; // of each side; larger files are not compared at all
 const MAX_BYTES = 200 * 1024; // of the lines that are shown
-const MAX_LINES = 5000;
+export const MAX_LINES = 5000;
 const MAX_EDITS = 1000; // beyond this the changed part is shown as removed, then added
 const CONTEXT = 3;
 
@@ -17,7 +17,8 @@ async function readSide(paths, hash) {
   const handle = await fs.open(blobPath(paths, hash), 'r');
   let bytes;
   try {
-    const buffer = Buffer.alloc(MAX_INPUT + 1);
+    const { size } = await handle.stat();
+    const buffer = Buffer.alloc(Math.min(size, MAX_INPUT) + 1);
     let length = 0;
     for (let read = 1; read > 0 && length < buffer.length; length += read) {
       read = (await handle.read(buffer, length, buffer.length - length, length)).bytesRead;

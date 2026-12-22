@@ -7,6 +7,7 @@ import { constants } from 'node:fs';
 import * as fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { AppError, runPaths } from '../contracts.mjs';
 import { big, hashFile, lstatOrNull, readJson, walk, writeJson } from './files.mjs';
@@ -53,7 +54,7 @@ export async function openStateRoot({ base } = {}) {
 }
 
 // ---------------------------------------------------------------------------
-// Windows. Not run yet: no Windows computer was available when this was written.
+// Windows
 
 async function openWindowsRoot(base) {
   const record = path.join(base ?? process.env.LOCALAPPDATA, 'sandboxing', 'root.json');
@@ -183,6 +184,9 @@ async function describeTool(name, top) {
   return found;
 }
 
+/** Copies in progress. Only one app uses a state root at a time, so any other is a leftover. */
+const copying = new Set();
+
 const summary = (files) => hashText(files.map((file) => `${file.hash} ${JSON.stringify(file.path)}`).sort().join('\n'));
 
 /**
@@ -210,21 +214,29 @@ export async function installTools(root, version, files) {
   const existing = await lstatOrNull(folder);
   if (existing?.isDirectory() && (await matches(folder).catch(() => false))) return folder;
 
-  const fresh = path.join(tools, `new-${randomBytes(8).toString('hex')}`);
-  await fs.mkdir(fresh, { mode: 0o700 });
-  for (const file of wanted) {
-    const target = path.join(fresh, ...file.path.split('/'));
-    await fs.mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
-    await fs.copyFile(file.from, target, constants.COPYFILE_EXCL);
-    await fs.chmod(target, 0o600);
+  const name = `new-${randomBytes(8).toString('hex')}`;
+  const fresh = path.join(tools, name);
+  copying.add(name);
+  try {
+    const leftovers = (await fs.readdir(tools)).filter((other) => /^new-[0-9a-f]{16}$/.test(other) && !copying.has(other));
+    await removeEntries(tools, leftovers); // of a copy that was cut off
+    await fs.mkdir(fresh, { mode: 0o700 });
+    for (const file of wanted) {
+      const target = path.join(fresh, ...file.path.split('/'));
+      await fs.mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
+      await fs.copyFile(file.from, target, constants.COPYFILE_EXCL);
+      await fs.chmod(target, 0o600);
+    }
+    if (!(await matches(fresh))) throw new AppError('failed', 'The tools of this app changed while they were being copied.');
+    if (existing) await removeEntries(tools, [version]);
+    await fs.rename(fresh, folder);
+    return folder;
+  } catch (error) {
+    await removeEntries(tools, [name]).catch(() => {});
+    throw error;
+  } finally {
+    copying.delete(name);
   }
-  if (!(await matches(fresh))) {
-    await removeTree(fresh);
-    throw new AppError('failed', 'The tools of this app changed while they were being copied.');
-  }
-  if (existing) await removeTree(folder);
-  await fs.rename(fresh, folder);
-  return folder;
 }
 
 // ---------------------------------------------------------------------------
@@ -232,7 +244,8 @@ export async function installTools(root, version, files) {
 
 /**
  * Deletes a run. Safe to repeat. `run.json` goes last, so an interrupted Discard is noticed.
- * Refuses anything that is not a run folder inside a state root.
+ * Refuses anything that is not a run folder inside a state root, and refuses with `busy` while
+ * a Keep is unfinished, because `backup` can then hold the only copy of a file.
  */
 export async function removeRun(paths) {
   const refused = () => new AppError('failed', 'The app refused to delete a folder that is not a run.');
@@ -253,39 +266,157 @@ export async function removeRun(paths) {
   const stat = await lstatOrNull(expected.run);
   if (stat === null) return;
   if (!stat.isDirectory()) throw refused();
+  const journal = await readJson(expected.journal);
+  if (journal !== null && journal.state !== 'done') throw new AppError('busy', 'Keeping changes was interrupted. Finish it first, because this run can hold the only copy of a file.');
 
-  for (const name of await fs.readdir(expected.run)) {
-    if (name !== path.basename(expected.record)) await removeTree(path.join(expected.run, name));
-  }
-  await removeTree(expected.run);
+  await hideBox(expected);
+  const record = path.basename(expected.record);
+  await removeEntries(expected.run, (await fs.readdir(expected.run)).filter((name) => name !== record));
+  await fs.rm(expected.record, { force: true });
+  await fs.rmdir(expected.run);
 }
 
-/** Deletes one path created by this app, without following links. */
-async function removeTree(target) {
-  const gone = async () => (await lstatOrNull(target)) === null;
-  try {
-    await fs.rm(target, { recursive: true, force: true, maxRetries: windows ? 5 : 0 });
-  } catch {
-    // Handled below: the sandboxed program can make files that resist deletion.
-  }
-  if (await gone()) return;
-  if (!windows) {
-    // It may have removed permissions, set macOS flags and access rules, or nested folders
-    // beyond the longest path Node can use. None of these commands follows a link. Each round
-    // opens at least one more level of locked folders.
-    const quietly = (file, ...args) => run(file, args, { maxBuffer: 1 << 26 }).catch(() => {});
-    for (let round = 0; round < 50 && !(await gone()); round += 1) {
-      if (process.platform === 'darwin') {
-        await quietly('/usr/bin/chflags', '-R', '-P', 'nouchg,nouappnd', target);
-        await quietly('/usr/bin/find', '-P', target, '-type', 'd', '-exec', '/bin/chmod', '-N', '{}', '+');
-        await quietly('/bin/chmod', '-R', '-P', 'u+rwx', target);
-      } else {
-        await quietly('/usr/bin/find', '-P', target, '-type', 'd', '-exec', '/bin/chmod', 'u+rwx', '{}', '+');
-      }
-      await quietly('/bin/rm', '-rf', '--', target);
+/**
+ * Gives `box` a name that was never granted, so that a process that survived in the sandbox
+ * loses access where the sandbox checks paths, as on macOS. A process that is already inside
+ * these folders may still change them, so the real protection is in deleteBelow().
+ */
+async function hideBox(paths) {
+  const stat = await lstatOrNull(paths.box);
+  if (stat === null) return;
+  if (stat.isDirectory()) await unlockBox(paths);
+  for (let tries = windows ? 20 : 1; ; tries -= 1) {
+    try {
+      await fs.rename(paths.box, path.join(paths.run, `removing-${randomBytes(8).toString('hex')}`));
+      return;
+    } catch (error) {
+      // Windows can hold a folder open for a moment after the last program ended.
+      if (tries <= 1) throw new AppError('failed', `The files could not be deleted yet. You can remove this folder yourself: ${paths.run}`, { cause: error });
+      await sleep(100);
     }
   }
-  if (!(await gone())) {
-    throw new AppError('failed', `Some files could not be deleted. You can remove this folder yourself: ${target}`);
+}
+
+const REMOVE_LIMIT_MS = 600000;
+const MAX_IDLE = 20; // attempts in a row that did nothing, for example because something interferes
+
+/**
+ * Deletes entries of a folder that only this app can change. Goes on as long as it makes
+ * progress, for at most ten minutes. What is left can be deleted by calling it again.
+ */
+async function removeEntries(folder, names) {
+  const deadline = Date.now() + REMOVE_LIMIT_MS;
+  const left = async () => {
+    const there = await Promise.all(names.map((name) => lstatOrNull(path.join(folder, name))));
+    return names.filter((_, i) => there[i] !== null);
+  };
+  let rest = await left();
+  for (let idle = 0; rest.length > 0 && idle < MAX_IDLE && Date.now() < deadline; rest = await left()) {
+    if (windows) {
+      for (const name of rest) await fs.rm(path.join(folder, name), { recursive: true, force: true, maxRetries: 5 }).catch(() => {});
+      idle += 1;
+      continue;
+    }
+    const args = ['--input-type=commonjs', '-e', `(${deleteBelow})()`, '--', ...rest];
+    const options = { cwd: folder, env: {}, timeout: Math.max(1, deadline - Date.now()), killSignal: 'SIGKILL' };
+    const { stdout } = await run(process.execPath, args, options).catch((error) => error);
+    if (Number(stdout) > 0) idle = 0;
+    else {
+      idle += 1;
+      await sleep(50);
+    }
+  }
+  if (rest.length > 0) throw new AppError('failed', `Some files could not be deleted. You can remove this folder yourself: ${path.join(folder, rest[0])}`);
+}
+
+/**
+ * Runs in a process of its own, because it changes the current folder. It gets its own text
+ * only, so it must not use anything from this file. Prints how many things it did. Exported
+ * only for its test.
+ *
+ * `rm`, `find -delete` and Node's `fs.rm` name an entry by a path. If a running process swaps a
+ * folder in that path for a link, they can delete outside files. This function steps into one
+ * folder at a time, checks that it arrived in the folder it looked at, and names only entries of
+ * the current folder. A swap then stops it. It also reaches paths that are too long to be named.
+ *
+ * It removes permissions, macOS flags and access rules that stand in the way. Two of these calls
+ * would follow a link put in place in that very instant: clearing the access rules of a folder
+ * macOS cannot open, and changing permissions on Linux. That could unlock an outside folder for
+ * its owner, but it cannot delete anything.
+ */
+export function deleteBelow() {
+  const fs = require('node:fs');
+  const { spawnSync } = require('node:child_process');
+  const big = { bigint: true };
+  const mac = process.platform === 'darwin';
+  let done = 0;
+  process.on('exit', () => fs.writeSync(1, String(done)));
+
+  const lstat = (name) => fs.lstatSync(name, { bigint: true, throwIfNoEntry: false });
+  const tool = (file, ...args) => spawnSync(file, args, { stdio: 'ignore' }).status === 0;
+  const requireSame = (stat) => {
+    const here = fs.statSync('.', big);
+    if (here.dev !== stat.dev || here.ino !== stat.ino) throw new Error('A folder was replaced.');
+  };
+
+  const allow = (name) => {
+    try { fs.chmodSync('.', 0o700); } catch { /* a flag can forbid it; see clear() */ }
+    if (name === '.' || !lstat(name)?.isDirectory()) return;
+    if (mac) tool('/bin/chmod', '-h', 'u+rwx', `./${name}`);
+    else fs.chmodSync(name, 0o700);
+  };
+  const clear = (name) => {
+    if (!mac) return;
+    for (const entry of new Set(['.', `./${name}`])) {
+      tool('/usr/bin/chflags', '-h', 'nouchg,nouappnd', entry);
+      if (!tool('/bin/chmod', '-h', '-N', entry) && lstat(entry)?.isSymbolicLink() === false) tool('/bin/chmod', '-N', entry);
+    }
+    allow(name);
+  };
+  const force = (name, step) => {
+    for (const help of [allow, clear, null]) {
+      try {
+        return step();
+      } catch (error) {
+        if (help === null || (error.code !== 'EACCES' && error.code !== 'EPERM')) throw error;
+        help(name);
+      }
+    }
+    return undefined;
+  };
+
+  let here = fs.statSync('.', big);
+  let names = process.argv.slice(1);
+  const above = [];
+  for (;;) {
+    if (names.length === 0) {
+      if (above.length === 0) return;
+      const { name, parent, rest } = above.pop();
+      process.chdir('..');
+      requireSame(parent);
+      force(name, () => fs.rmdirSync(name));
+      done += 1;
+      here = parent;
+      names = rest;
+      continue;
+    }
+    const entry = names.pop();
+    const stat = force('.', () => lstat(entry));
+    if (!stat) continue;
+    if (!stat.isDirectory()) {
+      force(String(entry), () => fs.unlinkSync(entry));
+      done += 1;
+      continue;
+    }
+    let name = String(entry);
+    if (!Buffer.from(name).equals(Buffer.from(entry))) {
+      name = `renamed-${process.hrtime.bigint()}`; // only text can name a folder to step into
+      fs.renameSync(entry, name);
+    }
+    force(name, () => process.chdir(name));
+    requireSame(stat);
+    above.push({ name, parent: here, rest: names });
+    here = stat;
+    names = force('.', () => fs.readdirSync('.', { encoding: 'buffer' }));
   }
 }

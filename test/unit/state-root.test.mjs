@@ -1,12 +1,13 @@
 // The app's private folder: who can open it, what a run gets, and what may be deleted.
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, test } from 'node:test';
 import { runPaths } from '../../src/contracts.mjs';
-import { checkIdentities, createRunFolders, installTools, lockBox, openStateRoot, removeRun, unlockBox } from '../../src/workspace/state-root.mjs';
+import { checkIdentities, createRunFolders, deleteBelow, installTools, lockBox, openStateRoot, removeRun, unlockBox } from '../../src/workspace/state-root.mjs';
 
 const posix = { skip: process.platform === 'win32' && 'needs POSIX files', timeout: 60000 };
 const mac = { skip: process.platform !== 'darwin' && 'needs macOS flags and access rules', timeout: 60000 };
@@ -145,10 +146,42 @@ describe('removing a run', { concurrency: true }, () => {
     const base = tempFolder(t);
     const { paths } = await createRunFolders((await openStateRoot({ base })).root, ID);
     plant(base, paths.work);
+    let nested = paths.home;
+    const levels = [];
+    for (let i = 0; i < 60; i += 1) { nested = path.join(nested, 'd'); fs.mkdirSync(nested); levels.push(nested); }
+    for (const level of levels.reverse()) fs.chmodSync(level, 0);
     await removeRun(paths);
     assert.equal(fs.existsSync(paths.run), false);
-    assert.deepEqual([mode(path.join(base, 'mine')), mode(path.join(base, 'mine/file'))], [0o500, 0o400], 'nothing outside was touched');
-    fs.chmodSync(path.join(base, 'mine'), 0o700);
+    checkMine(base);
+  });
+
+  test('never deletes through a folder that is swapped at the worst moment', posix, async (t) => {
+    // The same function that removeRun starts, with a swap put exactly between two of its steps.
+    const attempt = (folder, before) => {
+      const { status, stderr } = spawnSync(process.execPath, ['--input-type=commonjs', '-e', `const fs = require('node:fs'); ${before}; (${deleteBelow})()`, '--', 'top'], { cwd: folder, encoding: 'utf8' });
+      return { status, stderr };
+    };
+    const make = () => {
+      const base = tempFolder(t);
+      for (const name of ['top/dir/inner', 'mine/inner']) fs.mkdirSync(path.join(base, name), { recursive: true });
+      for (const name of ['top/dir/x', 'top/dir/inner/x', 'mine/x', 'mine/inner/x', 'x']) fs.writeFileSync(path.join(base, name), '');
+      return base;
+    };
+    // After it looked at `dir`, and before it steps in, a link to `mine` takes its place.
+    const down = make();
+    const swap = `const real = fs.lstatSync; fs.lstatSync = (name, ...rest) => { const stat = real(name, ...rest); if (String(name) === 'dir') { fs.lstatSync = real; fs.renameSync('dir', '../away'); fs.symlinkSync('../mine', 'dir'); } return stat; }`;
+    const first = attempt(down, swap);
+    assert.match(first.stderr, /A folder was replaced/);
+    assert.deepEqual(fs.readdirSync(path.join(down, 'mine')).sort(), ['inner', 'x']);
+    assert.equal(attempt(down, '').status, 0);
+    assert.equal(fs.existsSync(path.join(down, 'top')), false);
+    assert.deepEqual(fs.readdirSync(path.join(down, 'mine')).sort(), ['inner', 'x']);
+    // While it is inside `inner`, that folder moves, so `..` leads into `mine`.
+    const up = make();
+    fs.writeFileSync(path.join(up, 'mine/dir'), '');
+    const move = `const real = fs.readdirSync; fs.readdirSync = (...args) => { const names = real(...args); if (process.cwd().endsWith('/dir/inner')) { fs.readdirSync = real; fs.renameSync(process.cwd(), '${path.join(up, 'mine/moved')}'); } return names; }`;
+    assert.match(attempt(up, move).stderr, /A folder was replaced/);
+    assert.deepEqual(fs.readdirSync(path.join(up, 'mine')).sort(), ['dir', 'inner', 'moved', 'x']);
   });
 
   test('deletes files with macOS flags and access rules', mac, async (t) => {
@@ -166,19 +199,41 @@ describe('removing a run', { concurrency: true }, () => {
     execFileSync('/usr/bin/chflags', ['uchg', path.join(paths.work, 'flag/f'), path.join(paths.work, 'flag'), path.join(paths.work, 'flags/inner'), path.join(paths.work, 'both')]);
     await removeRun(paths);
     assert.equal(fs.existsSync(paths.run), false);
-    fs.chmodSync(path.join(base, 'mine'), 0o700);
+    checkMine(base);
   });
+
+  /** Checks that nothing outside was touched, and makes it possible to delete it. */
+  function checkMine(base) {
+    const mine = path.join(base, 'mine');
+    const file = path.join(mine, 'file');
+    assert.deepEqual([mode(mine), mode(file), fs.readFileSync(file, 'utf8')], [0o500, 0o400, 'x']);
+    if (process.platform === 'darwin') {
+      const listing = execFileSync('/bin/ls', ['-leOd', mine, file], { encoding: 'utf8' });
+      assert.equal(listing.match(/deny delete/g)?.length, 2, listing);
+      assert.match(listing, /uchg/);
+      execFileSync('/usr/bin/chflags', ['nouchg', file]);
+      execFileSync('/bin/chmod', ['-N', mine, file]);
+    }
+    fs.chmodSync(mine, 0o700);
+  }
 
   /** Things that resist deletion, and links to things that must survive it. */
   function plant(base, work) {
     fs.mkdirSync(path.join(base, 'mine'));
     fs.writeFileSync(path.join(base, 'mine/file'), 'x');
     fs.chmodSync(path.join(base, 'mine/file'), 0o400);
+    if (process.platform === 'darwin') {
+      for (const name of ['mine', 'mine/file']) execFileSync('/bin/chmod', ['+a', 'everyone deny delete', path.join(base, name)]);
+      execFileSync('/usr/bin/chflags', ['uchg', path.join(base, 'mine/file')]);
+    }
     fs.chmodSync(path.join(base, 'mine'), 0o500);
     fs.symlinkSync(path.join(base, 'mine'), path.join(work, 'out'));
     fs.symlinkSync(path.join(base, 'mine/file'), path.join(work, 'out-file'));
     fs.mkdirSync(path.join(work, 'closed/deeper'), { recursive: true });
     fs.writeFileSync(path.join(work, 'closed/deeper/f'), 'x');
+    // Inside locked folders, so that they are still there when the locks are opened.
+    fs.symlinkSync(path.join(base, 'mine'), path.join(work, 'closed/deeper/out'));
+    fs.symlinkSync(path.join(base, 'mine/file'), path.join(work, 'closed/deeper/out-file'));
     fs.chmodSync(path.join(work, 'closed/deeper'), 0);
     fs.chmodSync(path.join(work, 'closed'), 0);
     execFileSync(process.execPath, ['-e', `
@@ -217,8 +272,47 @@ describe('tools', { concurrency: true }, () => {
       assert.ok(fs.lstatSync(path.join(folder, 'probe.mjs')).isFile());
       assert.equal(fs.readFileSync(path.join(folder, 'probe.mjs'), 'utf8'), fs.readFileSync(files['probe.mjs'], 'utf8'));
     }
-    assert.deepEqual(fs.readdirSync(path.join(root, 'tools')), ['1.0.0']);
+    fs.mkdirSync(path.join(root, 'tools/new-0123456789abcdef/half'), { recursive: true }); // of a copy that was cut off
+    fs.mkdirSync(path.join(root, 'tools/new-mine'));
+    fs.writeFileSync(files['probe.mjs'], 'again a new version');
+    await installTools(root, '1.0.0', files);
+    // A copy that is still being made is not a leftover.
+    fs.mkdirSync(path.join(base, 'many'));
+    for (let i = 0; i < 400; i += 1) fs.writeFileSync(path.join(base, 'many', `${i}`), 'x');
+    const slow = installTools(root, '2.0.0', { many: path.join(base, 'many') });
+    while (!fs.readdirSync(path.join(root, 'tools')).some((name) => /^new-[0-9a-f]{16}$/.test(name))) await new Promise(setImmediate);
+    await installTools(root, '1.0.0-extract', { 'probe.mjs': files['probe.mjs'] });
+    assert.equal(fs.existsSync(path.join(root, 'tools/2.0.0')), false, 'both must overlap for this test to mean anything');
+    await slow;
+    fs.rmdirSync(path.join(root, 'tools/new-mine'));
+    assert.deepEqual(fs.readdirSync(path.join(root, 'tools')).sort(), ['1.0.0', '1.0.0-extract', '2.0.0']);
     assert.ok(fs.existsSync(path.join(base, 'app/koffi/index.js')), 'the app itself was not touched');
     for (const version of ['', '..', '.', 'a/b', '../x']) await assert.rejects(installTools(root, version, files), { code: 'failed' });
+  });
+});
+
+describe('removing a run, step by step', () => {
+  test('`box` gets a new name first, and run.json goes last', posix, async (t) => {
+    const { root } = await openStateRoot({ base: tempFolder(t) });
+    const { paths } = await createRunFolders(root, ID);
+    fs.writeFileSync(paths.record, '{}');
+    fs.writeFileSync(path.join(paths.work, 'x'), '');
+    await lockBox(paths);
+    const seen = {};
+    const real = { readdir: fs.promises.readdir, rm: fs.promises.rm };
+    t.after(() => { Object.assign(fs.promises, real); syncBuiltinESMExports(); });
+    fs.promises.readdir = async (folder, ...rest) => {
+      if (folder === paths.run) seen.listed ??= fs.readdirSync(paths.run).sort();
+      return real.readdir(folder, ...rest);
+    };
+    fs.promises.rm = async (target, ...rest) => {
+      if (target === paths.record) seen.beforeRecord = fs.readdirSync(paths.run);
+      return real.rm(target, ...rest);
+    };
+    syncBuiltinESMExports();
+    await removeRun(paths);
+    assert.deepEqual(seen.listed.map((name) => name.replace(/[0-9a-f]{16}$/, '')), ['backup', 'blobs', 'input', 'removing-', 'run.json']);
+    assert.deepEqual(seen.beforeRecord, ['run.json']);
+    assert.equal(fs.existsSync(paths.run), false);
   });
 });

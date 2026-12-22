@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, test } from 'node:test';
@@ -66,18 +67,29 @@ function attachDisk(t, size, format) {
   return { folder, mount, detach: () => { hdiutil('detach', mount, '-force'); attached.delete(mount); } };
 }
 
+/**
+ * Replaces one file system call for a test, to make something happen at an exact moment.
+ * Only used in groups that run one test after another.
+ */
+function patch(t, name, make) {
+  const real = fs.promises[name];
+  fs.promises[name] = make(real);
+  syncBuiltinESMExports();
+  t.after(() => { fs.promises[name] = real; syncBuiltinESMExports(); });
+}
+
 /** A sealed run. `changes` are made in the sandbox copy; null deletes. */
-async function setUp(t, { files = {}, changes = {}, github = false, prepare = () => {}, base = tempFolder(t), work = () => {} }) {
+async function setUp(t, { files = {}, changes = {}, github = false, prepare = () => {}, base = tempFolder(t), work = () => {}, minFreeMb }) {
   const project = path.join(base, 'project');
   fs.mkdirSync(project);
   const { root } = await openStateRoot({ base });
   const { paths, identities } = await createRunFolders(root, randomBytes(8).toString('hex'));
   write(github ? paths.work : project, files);
   prepare(github ? paths.work : project);
-  const { baseline } = github ? await readBaseline({ paths }) : await copyIn({ source: { kind: 'folder', path: project }, paths });
+  const { baseline } = github ? await readBaseline({ paths, minFreeMb }) : await copyIn({ source: { kind: 'folder', path: project }, paths, minFreeMb });
   write(paths.work, changes);
   work(paths.work);
-  const result = await seal({ paths, identities, baseline, sourceKind: github ? 'github' : 'folder' });
+  const result = await seal({ paths, identities, baseline, sourceKind: github ? 'github' : 'folder', minFreeMb });
   const number = (name) => result.changes.find((change) => change.path === name).n;
   const request = { paths, seal: result, sealId: result.sealId, numbers: result.changes.filter((change) => change.keepable).map((change) => change.n), destination: github ? path.join(base, 'kept') : project };
   return { base, project, paths, seal: result, number, request, keep: (more) => keep({ ...request, ...more }) };
@@ -224,21 +236,24 @@ describe('keep', { concurrency: true }, () => {
     assert.deepEqual(fs.readdirSync(run.project).sort(), ['a.txt', 'b.txt', 'dir', 'untouched']);
   });
 
-  test('a crash after each step can be finished', { ...posix, timeout: 120000 }, async (t) => {
+  for (const hardLinks of [true, false]) test(`a crash after each step can be finished${hardLinks ? '' : ', without hard links'}`, { ...posix, timeout: 120000 }, async (t) => {
     const url = JSON.stringify(new URL('../../src/workspace/keep.mjs', import.meta.url).href);
     const reference = await setUp(t, EDITS);
     const steps = [];
     const expected = await reference.keep({ onStep: (name) => steps.push(name) });
+    if (!hardLinks) steps.splice(steps.indexOf('linked'), 1, 'claimed');
     const wanted = tree(reference.project);
-    assert.deepEqual([...new Set(steps)].sort(), ['applied', 'backed-up', 'deleted', 'folder', 'journal', 'linked', 'placed', 'temp-created', 'temp-written']);
+    assert.deepEqual([...new Set(steps)].sort(), ['applied', 'backed-up', hardLinks ? 'linked' : 'claimed', 'deleted', 'folder', 'journal', 'placed', 'temp-created', 'temp-written'].sort());
     t.diagnostic(`${steps.length} steps: ${steps.join(', ')}`);
 
     await Promise.all(steps.map(async (name, i) => {
       const run = await setUp(t, EDITS);
       const child = spawn(process.execPath, ['--input-type=module', '-e', `
-        import fs from 'node:fs'; import { keep } from ${url};
+        import fs from 'node:fs'; import { syncBuiltinESMExports } from 'node:module'; import { keep } from ${url};
+        if (${!hardLinks}) fs.promises.link = async () => { throw Object.assign(new Error('no links'), { code: 'ENOTSUP', syscall: 'link' }); };
+        syncBuiltinESMExports();
         let n = 0;
-        await keep({ ...JSON.parse(fs.readFileSync(0)), onStep() { if (n++ === ${i}) process.kill(process.pid, 'SIGKILL'); } });`], { stdio: ['pipe', 'inherit', 'inherit'] });
+        await keep({ ...JSON.parse(fs.readFileSync(0)), onStep(name) { if (n++ === ${i} && name === '${name}') process.kill(process.pid, 'SIGKILL'); } });`], { stdio: ['pipe', 'inherit', 'inherit'] });
       child.stdin.end(JSON.stringify(run.request));
       const signal = await new Promise((resolve) => child.once('exit', (_, by) => resolve(by)));
       assert.equal(signal, 'SIGKILL', `${name} must really be cut off`);
@@ -268,6 +283,7 @@ describe('keep', { concurrency: true }, () => {
   test('a file that changes while Keep is writing is left alone', posix, async (t) => {
     for (const [moment, name, change] of [
       ['backed-up', 'a.txt', (p) => fs.appendFileSync(path.join(p, 'a.txt'), 'x')],
+      ['backed-up', 'b.txt', (p) => fs.writeFileSync(path.join(p, 'b.txt'), 'z')], // was to be deleted
       ['temp-written', 'a.txt', (p) => fs.writeFileSync(path.join(p, 'a.txt'), 'z')], // the same size
       ['temp-written', 'new/deep/d.txt', (p) => fs.writeFileSync(path.join(p, 'new/deep/d.txt'), 'mine')],
       ['temp-written', 'dir/c.txt', (p) => { fs.renameSync(path.join(p, 'dir'), path.join(p, 'dir2')); fs.symlinkSync('dir2', path.join(p, 'dir')); }],
@@ -278,6 +294,38 @@ describe('keep', { concurrency: true }, () => {
       assert.deepEqual([result.written, result.conflicts.map((conflict) => conflict.path)], [[], [name]], `${moment} ${name}`);
       assert.deepEqual(fs.readFileSync(path.join(run.project, name)), mine);
     }
+  });
+
+  test('a destination that became a link is not written to, and works again when it is back', posix, async (t) => {
+    for (const level of ['destination', 'parent']) {
+      const run = await setUp(t, { github: true, files: { x: '1' } });
+      const parent = path.join(run.base, 'parent');
+      const destination = path.join(parent, 'kept');
+      fs.mkdirSync(destination, { recursive: true });
+      const stop = new Error('stop');
+      await assert.rejects(run.keep({ destination, onStep: (name) => { if (name === 'journal') throw stop; } }), stop);
+      const place = level === 'parent' ? parent : destination;
+      fs.renameSync(place, path.join(run.base, 'moved'));
+      fs.symlinkSync(path.join(run.base, 'moved'), place);
+      await assert.rejects(finishKeep({ paths: run.paths }), { code: 'failed', message: /no longer there/ }, level);
+      assert.deepEqual(fs.readdirSync(destination), []);
+      fs.unlinkSync(place);
+      fs.renameSync(path.join(run.base, 'moved'), place);
+      assert.deepEqual(await finishKeep({ paths: run.paths }), { written: ['x'], conflicts: [] });
+    }
+  });
+
+  test('a run with an unfinished Keep cannot be deleted', posix, async (t) => {
+    const run = await setUp(t, { files: { 'old.txt': 'my only copy' }, changes: { 'old.txt': null } });
+    const stop = new Error('stop');
+    await assert.rejects(run.keep({ onStep: (name) => { if (name === 'deleted') throw stop; } }), stop);
+    assert.deepEqual(fs.readdirSync(run.project), []);
+    await assert.rejects(removeRun(run.paths), { code: 'busy' });
+    assert.equal(fs.readFileSync(path.join(run.paths.backup, '1/old.txt'), 'utf8'), 'my only copy');
+    assert.ok(fs.existsSync(run.paths.sealed));
+    await finishKeep({ paths: run.paths });
+    await removeRun(run.paths);
+    assert.equal(fs.existsSync(run.paths.run), false);
   });
 
   test('replaying a finished Keep changes nothing', posix, async (t) => {
@@ -314,11 +362,39 @@ describe('keep', { concurrency: true }, () => {
 });
 
 // One after another, because macOS gets very slow when several disk images are used at once.
+/** Makes hard links fail for one run, as on exFAT. `before` runs at the last moment before that. */
+function patchLink(t, run, before = () => {}) {
+  patch(t, 'link', (real) => async (from, to) => {
+    if (!to.startsWith(run.project)) return real(from, to);
+    before(to);
+    throw Object.assign(new Error('no links'), { code: 'ENOTSUP', syscall: 'link' });
+  });
+}
+
 describe('keep, on other disks', () => {
+  test('a new folder with an accented name works on a disk that stores it differently', mac, async (t) => {
+    const { mount, detach } = attachDisk(t, '20m', 'HFS+');
+    try {
+      const destination = path.join(mount, 'caf\u00E9'); // the disk returns e and an accent
+      const run = await setUp(t, { github: true, files: { a: '1', 'b/c': '2' } });
+      const expected = { written: ['a', 'b/c'], conflicts: [] };
+      assert.deepEqual(await run.keep({ destination }), expected);
+      assert.deepEqual(await run.keep({ destination }), expected);
+      const cut = await setUp(t, { github: true, files: { a: '1' } });
+      const stop = new Error('stop');
+      const other = path.join(mount, 'na\u00EFve');
+      await assert.rejects(cut.keep({ destination: other, onStep: (name) => { if (name === 'temp-created') throw stop; } }), stop);
+      assert.deepEqual(await finishKeep({ paths: cut.paths }), { written: ['a'], conflicts: [] });
+      assert.notEqual(fs.readdirSync(mount).find((name) => name.startsWith('caf')), 'caf\u00E9', 'the disk must store another form for this test to mean anything');
+    } finally {
+      detach();
+    }
+  });
+
   test('names that differ only by case collide only on a disk that ignores case', mac, async (t) => {
     const { folder, mount, detach } = attachDisk(t, '40m', 'Case-sensitive APFS');
     try {
-      const run = await setUp(t, { github: true, base: mount, files: { 'Read.me': '1', 'READ.ME': '2', 'lib/a': '3', 'LIB/b': '4' } });
+      const run = await setUp(t, { github: true, base: mount, minFreeMb: 0, files: { 'Read.me': '1', 'READ.ME': '2', 'lib/a': '3', 'LIB/b': '4' } });
       const elsewhere = path.join(folder, 'kept');
       const result = await run.keep({ destination: elsewhere });
       assert.deepEqual(result.written, []);
@@ -352,12 +428,58 @@ describe('keep, on other disks', () => {
   test('works on a disk without hard links', mac, async (t) => {
     const { mount, detach } = attachDisk(t, '20m', 'ExFAT');
     try {
-      const run = await setUp(t, { github: true, files: { a: '1', 'b/c': '2' } });
+      const run = await setUp(t, { github: true, files: { a: '1', 'b/c': '2', empty: '' } });
       const destination = path.join(mount, 'kept');
-      assert.deepEqual(await run.keep({ destination }), { written: ['a', 'b/c'], conflicts: [] });
+      const steps = [];
+      assert.deepEqual(await run.keep({ destination, onStep: (name) => steps.push(name) }), { written: ['a', 'b/c', 'empty'], conflicts: [] });
+      assert.ok(steps.includes('claimed'), 'the disk must have no hard links for this test to mean anything');
       assert.equal(fs.readFileSync(path.join(destination, 'b/c'), 'utf8'), '2');
+      // Cut off after the claim: our own empty file is recognised, one made by the user is not.
+      for (const own of [true, false]) {
+        const cut = await setUp(t, { github: true, files: { a: '1' } });
+        const place = path.join(mount, `cut-${own}`);
+        const stop = new Error('stop');
+        await assert.rejects(cut.keep({ destination: place, onStep: (name) => { if (name === 'claimed') throw stop; } }), stop);
+        if (!own) { fs.rmSync(path.join(place, 'a')); execFileSync('/bin/sleep', ['0.05']); fs.writeFileSync(path.join(place, 'a'), ''); }
+        assert.deepEqual((await finishKeep({ paths: cut.paths })).written, own ? ['a'] : []);
+        assert.equal(fs.readFileSync(path.join(place, 'a'), 'utf8'), own ? '1' : '');
+      }
     } finally {
       detach();
     }
+  });
+});
+
+describe('keep, when something changes in between', () => {
+  test('an empty file of the user is never taken for our own', posix, async (t) => {
+    const run = await setUp(t, { changes: { 'new.txt': 'reviewed' } });
+    const target = path.join(run.project, 'new.txt');
+    patchLink(t, run);
+    const stop = new Error('stop');
+    await assert.rejects(run.keep({ onStep: (name) => { if (name === 'claimed') throw stop; } }), stop);
+    assert.equal(fs.statSync(target).size, 0);
+    fs.rmSync(target);
+    execFileSync('/bin/sleep', ['0.05']); // longer than the clock step of any file system here
+    fs.writeFileSync(target, ''); // the user's own, at the same path and just as empty
+    const mine = fs.statSync(target).ino;
+    const result = await finishKeep({ paths: run.paths });
+    assert.deepEqual([result.written, result.conflicts.map((conflict) => conflict.path)], [[], ['new.txt']]);
+    assert.deepEqual([fs.statSync(target).size, fs.statSync(target).ino], [0, mine]);
+  });
+
+  test('a file that appears at the last moment is never overwritten, without hard links', posix, async (t) => {
+    const run = await setUp(t, { changes: { 'new.txt': 'reviewed' } });
+    patchLink(t, run, (to) => fs.writeFileSync(to, 'mine'));
+    const result = await run.keep();
+    assert.deepEqual([result.written, result.conflicts.map((conflict) => conflict.path)], [[], ['new.txt']]);
+    assert.equal(fs.readFileSync(path.join(run.project, 'new.txt'), 'utf8'), 'mine');
+  });
+
+  test('a claimed file that the user fills is left alone', posix, async (t) => {
+    const run = await setUp(t, { changes: { 'new.txt': 'reviewed' } });
+    patchLink(t, run);
+    const result = await run.keep({ onStep: (name) => { if (name === 'claimed') fs.writeFileSync(path.join(run.project, 'new.txt'), 'mine'); } });
+    assert.deepEqual(result.written, []);
+    assert.equal(fs.readFileSync(path.join(run.project, 'new.txt'), 'utf8'), 'mine');
   });
 });

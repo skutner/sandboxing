@@ -255,6 +255,61 @@ describe('seal', { concurrency: true }, () => {
     assert.ok(find(result, 'new').reason.includes(path.join(outside, 'secret')));
   });
 
+  test('a sparse file, or too little free space, leaves only Discard', posix, async (t) => {
+    const run = await setUp(t, { a: '1' });
+    fs.truncateSync(path.join(run.work, 'a'), 3 * 2 ** 30); // takes no space until it is read
+    const before = fs.statfsSync(run.base);
+    const result = await run.seal({ maxBytes: 100e6 });
+    const after = fs.statfsSync(run.base);
+    assert.deepEqual([result.tooLarge, result.changes], [true, []]);
+    assert.ok((before.bavail - after.bavail) * before.bsize < 1e9, 'its bytes were not written out');
+    const full = await setUp(t, { a: '1' });
+    assert.equal((await full.seal({ minFreeMb: Number.MAX_SAFE_INTEGER })).tooLarge, true);
+    const exact = await setUp(t, { a: '1' });
+    write(exact.work, { a: '12', b: '34' });
+    assert.equal((await exact.seal({ maxBytes: 4 })).tooLarge, false);
+  });
+
+  test('a Git repository without a .git folder is flagged', posix, async (t) => {
+    const settings = '[core]\n\tfsmonitor = "touch /tmp/x; false"\n';
+    const run = await setUp(t, { a: '1' });
+    write(run.work, { 'docs/HEAD': 'ref: refs/heads/main\n', 'docs/config': settings, 'docs/objects/readme': 'x', 'docs/refs/readme': 'x' });
+    const result = await run.seal();
+    for (const name of ['docs/HEAD', 'docs/config']) assert.match(find(result, name).risks.join(), /Git can treat the folder/, name);
+    // The HEAD can also have been there before, and then it is not in the list of changes.
+    const old = await setUp(t, { 'fixture/HEAD': 'ref: refs/heads/main\n', 'fixture/config': '' });
+    write(old.work, { 'fixture/config': settings, 'fixture/hooks/post-checkout': 'x', 'fixture/readme': 'x' });
+    const { changes } = await old.seal();
+    assert.deepEqual(changes.map((change) => [change.path, change.risks.length]), [['fixture/config', 1], ['fixture/hooks/post-checkout', 1], ['fixture/readme', 0]]);
+  });
+
+  test('a change that cannot be viewed is flagged', posix, async (t) => {
+    const long = (line) => `evil()\n${line.repeat(1048576 / line.length)}`;
+    const run = await setUp(t, { 'app.txt': 'text\n', 'photo.png': Buffer.from([1, 0, 2]), 'big.txt': `x${'y'.repeat(1.5e6)}`, 'ok.js': 'a\n' });
+    write(run.work, {
+      'app.txt': 'evil()\n//\0\n', 'photo.png': Buffer.from([1, 0, 3]), 'big.txt': `x${'z'.repeat(1.5e6)}\0`, 'ok.js': 'b\n',
+      'huge.js': long('x'), 'cut.py': 'x\n'.repeat(6000), 'hidden.ts': 'a\0b', 'small.sh': 'echo\n', 'notes.txt': long('x'), 'node_modules/huge.js': long('x'),
+    });
+    const result = await run.seal();
+    const flagged = Object.fromEntries(result.changes.map((change) => [change.path, change.risks.map((risk) => (/was text/.test(risk) ? 'turned' : /source code/.test(risk) ? 'source' : 'other')).join()]));
+    assert.deepEqual(flagged, {
+      'app.txt': 'turned', 'big.txt': '', 'cut.py': 'source', 'hidden.ts': 'source', 'huge.js': 'source', 'node_modules/huge.js': 'other', 'notes.txt': '', 'ok.js': '', 'photo.png': '', 'small.sh': '',
+    });
+    const code = await setUp(t, { 'app.js': 'ok\n' });
+    write(code.work, { 'app.js': 'evil()\n//\0\n' });
+    assert.equal((await code.seal()).changes[0].risks.length, 2);
+  });
+
+  test('many large source files are flagged without comparing them all', { ...posix, timeout: 60000 }, async (t) => {
+    // Each differs in one line only, so a comparison would show it in full.
+    const text = (first) => `${first}\n${'x'.repeat(99)}\n`.padEnd(1e6, `${'y'.repeat(99)}\n`);
+    const files = Object.fromEntries(Array.from({ length: 80 }, (_, i) => [`${String(i).padStart(2, '0')}.js`, text('a')]));
+    const run = await setUp(t, files);
+    write(run.work, Object.fromEntries(Object.keys(files).map((name) => [name, text('b')])));
+    const { changes } = await run.seal();
+    assert.deepEqual(changes.map((change) => change.risks.length), Array.from({ length: 80 }, (_, i) => (i < 67 ? 0 : 1)));
+  });
+
   test('over a cap only Discard is left', posix, async (t) => {
     for (const caps of [{ entries: 2, bytes: 1000, depth: 10 }, { entries: 100, bytes: 3, depth: 10 }, { entries: 100, bytes: 1000, depth: 1 }]) {
       const run = await setUp(t, { a: '1' });

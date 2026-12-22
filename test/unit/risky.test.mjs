@@ -1,7 +1,7 @@
 // Files that could run later are flagged, however their names are disguised.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { foldName, programKind, risksOf } from '../../src/workspace/risky.mjs';
+import { foldName, folderOfHead, looksLikeSource, programKind, repositoryRisk, risksOf } from '../../src/workspace/risky.mjs';
 
 const CATEGORIES = {
   Git: ['.git/config', 'sub/.git/hooks/pre-commit', '.git', '.husky/pre-push', '.githooks/x', '.gitattributes', 'a/.gitmodules'],
@@ -10,7 +10,9 @@ const CATEGORIES = {
   shell: ['.envrc', '.npmrc', '.yarnrc', '.yarnrc.yml'],
   build: ['package.json', 'package-lock.json', 'yarn.lock', 'pnpm-lock.yaml', 'Cargo.lock', 'poetry.lock', 'bun.lockb', 'Makefile', 'pyproject.toml', 'setup.py', 'conftest.py', 'a/evil.pth', 'build.rs', '.cargo/config', '.cargo/config.toml', 'build.gradle', 'app/build.gradle.kts', 'gradlew', 'gradle/wrapper/gradle-wrapper.properties'],
   configs: ['vite.config.js', 'x.config.cjs', 'x.config.mjs', 'x.config.ts'],
-  workflows: ['.github/workflows/ci.yml'],
+  'more tools': ['.eslintrc', '.eslintrc.js', 'a/.eslintrc.json', '.pnpmfile.cjs', '.pre-commit-config.yaml', 'Rakefile', 'sub/CMakeLists.txt'],
+  repositories: ['HEAD', 'docs/HEAD', 'docs/head', 'docs/HEAD.', 'docs/HE\u200BAD'],
+  workflows: ['.github/workflows/ci.yml', '.github/actions/x/action.yml', '.gitlab-ci.yml'],
   dependencies: ['node_modules/a/index.js', 'x/node_modules/.bin/a', '.venv/bin/x', 'venv/lib/x.py', 'lib/python3/site-packages/a.py'],
   shortcuts: ['a.lnk', 'a.url', 'a.bat', 'a.cmd', 'a.ps1', 'a.command'],
 };
@@ -41,6 +43,18 @@ test('flags programs by the program bit and by their first bytes', () => {
     assert.equal(programKind(start), kind, start.toString('hex'));
     if (kind) assert.equal(risksOf('notes', { program: kind }).length, 1);
   }
+});
+
+test('flags what Git would run in a folder that has a HEAD', () => {
+  const heads = new Set([folderOfHead('docs/HEAD'), folderOfHead('Head')]);
+  for (const name of ['docs/config', 'DOCS/Config', 'docs/config.worktree', 'docs/hooks/post-checkout', 'config', 'hooks/x']) assert.equal(repositoryRisk(name, heads).length, 1, name);
+  for (const name of ['docs/readme', 'other/config', 'docs/deeper/config', 'docs/hooks/deeper/x', 'readme']) assert.deepEqual(repositoryRisk(name, heads), [], name);
+  assert.equal(folderOfHead('docs/header'), null);
+});
+
+test('knows source code by its name', () => {
+  for (const name of ['a.js', 'x/a.MJS', 'a.d.ts', 'a.py', 'a.sh', 'a.rs', 'a.html', 'a.js ']) assert.ok(looksLikeSource(name), name);
+  for (const name of ['a.txt', 'a.png', 'js', 'a.json', 'a.csv', 'a.js/readme']) assert.ok(!looksLikeSource(name), name);
 });
 
 test('several reasons are all given', () => {

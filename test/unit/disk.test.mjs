@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, test } from 'node:test';
@@ -26,7 +27,7 @@ function setUp(t) {
 }
 
 async function until(condition) {
-  while (!condition()) await sleep(5);
+  for (const end = Date.now() + 10000; !condition(); await sleep(5)) assert.ok(Date.now() < end, 'this never happened');
 }
 
 describe('disk watch', { concurrency: true }, () => {
@@ -122,5 +123,34 @@ describe('disk watch', { concurrency: true }, () => {
     await early.ready;
     await sleep(100);
     assert.deepEqual(calls, []);
+  });
+});
+
+describe('disk watch, when something changes in between', () => {
+  test('a folder that is swapped for a link while it is counted does not count', posix, async (t) => {
+    const { run, work, calls, start } = setUp(t);
+    const outside = path.join(run, 'outside');
+    fs.mkdirSync(outside);
+    fs.writeFileSync(path.join(outside, 'big'), Buffer.alloc(3 * MB));
+    let swapped = false;
+    let countsAfter = 0;
+    const real = fs.promises.opendir;
+    fs.promises.opendir = (folder, ...rest) => {
+      if (swapped && String(folder) === path.join(run, 'box')) countsAfter += 1;
+      if (String(folder) === path.join(work, 'dir') && !swapped) {
+        swapped = true;
+        fs.rmdirSync(path.join(work, 'dir'));
+        fs.symlinkSync(outside, path.join(work, 'dir'));
+      }
+      return real(folder, ...rest);
+    };
+    syncBuiltinESMExports();
+    t.after(() => { fs.promises.opendir = real; syncBuiltinESMExports(); });
+    const watch = start(1);
+    await watch.ready; // before the folder exists, so that it counts as growth
+    fs.mkdirSync(path.join(work, 'dir'));
+    await until(() => countsAfter >= 2 || calls.length > 0);
+    assert.deepEqual(calls, []);
+    assert.ok(watch.usedMb() < 0.1);
   });
 });

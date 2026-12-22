@@ -214,12 +214,12 @@ async function makeParents(destination, relative, onStep) {
 async function writeTemp(paths, step, temp, now, onStep) {
   const blob = blobPath(paths, step.hash);
   // For a new file the user's own default permissions apply. A replaced file keeps its own.
-  const mode = now.kind === 'file' ? 0o600 : step.executable ? 0o777 : 0o666;
+  const mode = step.before !== null ? 0o600 : step.executable ? 0o777 : 0o666;
   const handle = await fs.open(temp, constants.O_RDWR | constants.O_CREAT | constants.O_EXCL | NO_LINKS, mode);
   try {
     await onStep('temp-created');
     await hashFile(blob, await fs.lstat(blob, big), handle);
-    if (now.kind === 'file' && !windows) {
+    if (step.before !== null && !windows) {
       const old = Number(now.stat.mode & 0o777n); // never setuid, setgid or sticky
       await handle.chmod(step.executable ? old | ((old & 0o444) >> 2) : old & ~0o111);
     }
@@ -231,21 +231,41 @@ async function writeTemp(paths, step, temp, now, onStep) {
   await onStep('temp-written');
 }
 
+const claimFile = (paths) => path.join(paths.run, 'claim.json');
+/** exFAT gives every empty file the same number, so the times count too. */
+const claimOf = (step, stat) => JSON.stringify([step.n, ...[stat.ino, stat.birthtimeNs, stat.mtimeNs].map(String)]);
+
+/** True for the empty file that this Keep itself put at a path, and for no other empty file. */
+async function isOurClaim(paths, step, now) {
+  if (step.before !== null || now.kind !== 'file' || now.stat.size !== 0n) return false;
+  return (await readJson(claimFile(paths)))?.claim === claimOf(step, now.stat);
+}
+
 /** Gives a new file its name. Unlike a rename, this cannot replace a file that just appeared. */
-async function placeNew(temp, full, onStep) {
-  try {
-    await fs.link(temp, full);
-  } catch (error) {
-    if (error.code === 'EEXIST') throw new Blocked(TAKEN);
-    if (!['ENOTSUP', 'EOPNOTSUPP', 'EPERM', 'ENOSYS', 'EMLINK'].includes(error.code)) throw error;
-    // Some disks, such as exFAT, have no hard links. Claim the name first, then fill it.
-    const claim = await fs.open(full, 'wx').catch((cause) => { throw cause.code === 'EEXIST' ? new Blocked(TAKEN) : cause; });
-    await claim.close();
-    await fs.rename(temp, full);
-    return;
+async function placeNew(paths, step, temp, full, claimed, onStep) {
+  if (!claimed) {
+    try {
+      await fs.link(temp, full);
+      await onStep('linked');
+      await fs.unlink(temp);
+      return;
+    } catch (error) {
+      if (error.code === 'EEXIST') throw new Blocked(TAKEN);
+      if (error.syscall !== 'link' || !['ENOTSUP', 'EOPNOTSUPP', 'EPERM', 'ENOSYS', 'EMLINK'].includes(error.code)) throw error;
+    }
+    // Some disks, such as exFAT, have no hard links. Claim the name with an empty file, record
+    // which file that is, then fill it. A crash before the record leaves an empty file that
+    // Finish reports as a conflict, because it could be the user's.
+    const handle = await fs.open(full, 'wx').catch((cause) => { throw cause.code === 'EEXIST' ? new Blocked(TAKEN) : cause; });
+    try {
+      await writeJson(claimFile(paths), { claim: claimOf(step, await handle.stat(big)) });
+    } finally {
+      await handle.close();
+    }
+    await onStep('claimed');
   }
-  await onStep('linked');
-  await fs.unlink(temp);
+  if (!(await isOurClaim(paths, step, await look(full)))) throw new Blocked(TAKEN);
+  await fs.rename(temp, full);
 }
 
 /** Does one step, or finds that it is already done. */
@@ -259,8 +279,9 @@ async function applyStep(paths, journal, step, onStep) {
 
   const now = await look(full);
   if (isFinished(now, step)) return;
-  if (!isOriginal(now, step)) throw new Blocked(step.before === null ? TAKEN : EDITED);
-  if (now.kind === 'file') {
+  const claimed = await isOurClaim(paths, step, now);
+  if (!claimed && !isOriginal(now, step)) throw new Blocked(step.before === null ? TAKEN : EDITED);
+  if (step.before !== null) {
     await backUp(paths, step, full, now);
     await onStep('backed-up');
   }
@@ -274,8 +295,8 @@ async function applyStep(paths, journal, step, onStep) {
   try {
     await writeTemp(paths, step, temp, now, onStep);
     await recheck(destination, step.path, now);
-    if (now.kind === 'file') await fs.rename(temp, full);
-    else await placeNew(temp, full, onStep);
+    if (step.before !== null) await fs.rename(temp, full);
+    else await placeNew(paths, step, temp, full, claimed, onStep);
   } catch (error) {
     await fs.rm(temp, { force: true }).catch(() => {});
     throw error;
@@ -283,11 +304,21 @@ async function applyStep(paths, journal, step, onStep) {
   await onStep('placed');
 }
 
+/**
+ * True when a path leads to a folder without passing a link. The text of the real path is not
+ * compared, because some disks return an accented name in another Unicode form.
+ */
+async function isRealFolder(folder) {
+  for (let at = folder; ; at = path.dirname(at)) {
+    if (!(await lstatOrNull(at))?.isDirectory()) return false;
+    if (path.dirname(at) === at) return true;
+  }
+}
+
 async function apply(paths, journal, onStep) {
   const { destination } = journal;
   if (journal.isNew && (await lstatOrNull(destination)) === null) await fs.mkdir(destination);
-  const real = await fs.realpath(destination).catch(() => null);
-  if (real !== destination || !(await fs.lstat(destination)).isDirectory()) {
+  if (!(await isRealFolder(destination))) {
     throw new AppError('failed', 'The folder to write to is no longer there. Put it back, then finish.');
   }
   const written = [];
