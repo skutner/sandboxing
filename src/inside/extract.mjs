@@ -216,7 +216,8 @@ class Unpacker {
       if (error.code === 'EEXIST') {
         throw new Refusal('duplicate', 'Two entries have the same name, or names this disk cannot tell apart.', name);
       }
-      if (error.code === 'ENAMETOOLONG') throw new Refusal('unsafe-name', 'A name is too long for this disk.', name);
+      // Windows says that the path is not found when it is too long. Its parent was made just before.
+      if (error.code === 'ENAMETOOLONG' || (windows && error.code === 'ENOENT')) throw new Refusal('unsafe-name', 'A name is too long for this disk.', name);
       throw error;
     }
   }

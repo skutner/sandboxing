@@ -16,7 +16,9 @@ import { start } from '../../src/engine/mxc.mjs';
 let base;
 let tools;
 before(() => {
-  base = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'sandboxing-extract-')));
+  // On Windows the home folder is denied as a whole, and the temporary folder is inside it.
+  const parent = process.platform === 'win32' ? path.parse(os.homedir()).root : os.tmpdir();
+  base = fs.realpathSync.native(fs.mkdtempSync(path.join(parent, 'sandboxing-extract-')));
   tools = path.join(base, 'tools');
   fs.mkdirSync(tools);
   fs.copyFileSync(fileURLToPath(new URL('../../src/inside/extract.mjs', import.meta.url)), path.join(tools, 'extract.mjs'));
