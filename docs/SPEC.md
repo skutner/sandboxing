@@ -136,7 +136,7 @@ The page, diffs and Keep use blobs and the manifest only. That is what makes "ke
 - New or changed links are never kept. Setuid bits are never set.
 - GitHub: the chosen folder must be new or empty. Every file in the manifest is offered, from blobs. Links are listed, not recreated.
 - Files that can run later are flagged and unticked: anything in `.git`, `.husky` or `.githooks`; `.gitattributes`, `.gitmodules`; `.vscode`, `.idea`, `*.code-workspace`, `.devcontainer`; `.claude`, `.codex`, `.cursor`, `.gemini`, `.mcp.json`, `AGENTS.md`, `CLAUDE.md`; `.envrc`, `.npmrc`, `.yarnrc*`; `package.json`, lock files, `Makefile`, `pyproject.toml`, `setup.py`, `conftest.py`, `*.pth`, `build.rs`, `.cargo/config*`, Gradle files, `*.config.{js,cjs,mjs,ts}`; `.github/workflows`; `node_modules`, virtual environments; anything executable, with `#!`, or an ELF, Mach-O or PE file; `.lnk`, `.url`, `.bat`, `.cmd`, `.ps1`, `.command`.
-- Matching folds case and Unicode form, drops invisible characters, trailing dots and spaces and Windows stream suffixes, and treats `git~1` as `.git`. The page says the list is not complete.
+- Matching folds case and Unicode form, drops invisible characters, trailing dots and spaces and Windows stream suffixes, and treats `git~1` as `.git`. The page says the list is not complete. A name with hidden characters or terminal codes is also listed first and unticked.
 
 ### GitHub projects: a snapshot, not a clone
 
@@ -166,7 +166,7 @@ Observed on Ubuntu 24.04 and 26.04 (run 51034118794): without the step, MXC refu
 | DNS rebinding | `Host` must be exactly `127.0.0.1:<port>`, else 421. Checked first and independent of the token |
 | Another local user | Listens only on `127.0.0.1`, random port. The browser opens a plain address. The user types a one-time 8-character code from the terminal; one guess per second overall, compared in constant time. No secret appears in a URL or command line, which other users can read |
 | Sandboxed code, network on | The engine blocks this computer. Even if that failed, a request without the token gets nothing |
-| Script injection | `default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; require-trusted-types-for 'script'`, plus `nosniff`, `no-store`, `no-referrer`, same-origin opener and resource policies |
+| Script injection | `default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; require-trusted-types-for 'script'`, plus `nosniff`, `no-store`, `Referrer-Policy: same-origin` (some browsers send `Origin: null` under `no-referrer`), same-origin opener and resource policies |
 
 The token is 32 random bytes in `sessionStorage`, which is separate per port. Cookies are not. Bodies are capped at 64 KB. Static files come from a fixed list, never from a request path.
 
@@ -294,7 +294,7 @@ P1 starts after the coordinator hands over `prototypes/limits` and the workflow.
 | `POST /api/runs/:id/stop`, `/discard` | 202; safe to repeat |
 | `GET /api/runs/:id/events?after=N` | streamed JSON lines, read with `fetch` |
 | `GET /api/runs/:id/changes?cursor=`, `/changes/:n` | pages of changes; one diff |
-| `POST /api/runs/:id/keep { sealId, changes[], destination? }` | 200; 409 with conflicts, nothing written |
+| `POST /api/runs/:id/keep { sealId, changes[], destination? }` | 200; 409 with conflicts, nothing written. `changes` holds numbers and `[from, to]` pairs, so that a large project fits in the body |
 
 Errors: `{ error: { code, message } }`, already passed through `visible()`.
 

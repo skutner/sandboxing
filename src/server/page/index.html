@@ -1,0 +1,261 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Local sandbox</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.mjs"></script>
+</head>
+<body>
+  <header>
+    <p class="name">Local sandbox</p>
+    <ol id="steps" hidden>
+      <li data-step="setup">Set up</li>
+      <li data-step="run">Run</li>
+      <li data-step="review">Review</li>
+    </ol>
+  </header>
+
+  <p id="connection" class="notice caution" role="status" hidden></p>
+  <p id="announce" class="unseen" role="status"></p>
+
+  <main>
+    <noscript><p class="notice caution">This page needs JavaScript. Turn it on for this address, then reload.</p></noscript>
+
+    <section id="view-signin" aria-labelledby="signin-title" hidden>
+      <h1 id="signin-title" tabindex="-1">Sign in</h1>
+      <p>The terminal where you started the app shows a code with 8 characters. It proves that you are the person who started it, and not another user of this computer.</p>
+      <form id="signin-form" novalidate>
+        <label for="code">Code from the terminal</label>
+        <div class="line">
+          <input id="code" class="code" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="20" aria-describedby="code-hint code-error">
+          <button class="primary">Sign in</button>
+        </div>
+        <p id="code-error" class="error" role="alert"></p>
+        <p id="code-hint" class="hint">Each code works once. Press Enter in the terminal to get a new one.</p>
+      </form>
+    </section>
+
+    <section id="view-blocked" aria-labelledby="blocked-title" hidden>
+      <h1 id="blocked-title" tabindex="-1">This computer cannot run the sandbox yet</h1>
+      <p>The app tested the sandbox when it started. A layer of protection is missing, so it will not run anything. It never continues with weaker protection.</p>
+      <ul id="refusals" class="problems"></ul>
+      <div id="blocked-setup"></div>
+      <p><button type="button" class="primary" data-check>Check again</button></p>
+      <p class="hint" data-check-result role="status"></p>
+    </section>
+
+    <section id="view-setup" aria-labelledby="setup-title" hidden>
+      <h1 id="setup-title" tabindex="-1">Run a project in a sandbox</h1>
+      <p>The program works on a copy of the project. You decide afterwards which changes reach your own folder.</p>
+
+      <form id="setup-form" novalidate>
+        <h2 id="source-title">Project</h2>
+        <div role="radiogroup" aria-labelledby="source-title" class="choices">
+          <label><input type="radio" name="source" value="folder" checked> A folder on this computer</label>
+          <label><input type="radio" name="source" value="github"> A public GitHub project</label>
+        </div>
+        <div id="source-folder">
+          <label for="source-path">Folder</label>
+          <div class="line">
+            <input id="source-path" autocomplete="off" spellcheck="false" aria-describedby="source-path-hint source-path-error">
+            <button type="button" data-browse="source-path">Browse<span class="unseen"> for the project folder</span></button>
+          </div>
+          <p id="source-path-error" class="error"></p>
+          <p id="source-path-hint" class="hint">Git history and files that probably hold secrets, such as .env and private keys, are left out of the copy.</p>
+        </div>
+        <div id="source-github" hidden>
+          <label for="source-url">GitHub address</label>
+          <input id="source-url" type="url" autocomplete="off" spellcheck="false" placeholder="https://github.com/owner/project" aria-describedby="source-url-hint source-url-error">
+          <p id="source-url-error" class="error"></p>
+          <p id="source-url-hint" class="hint">The app downloads a snapshot without Git history.</p>
+          <p class="notice caution">Code you do not know belongs in a virtual machine. This sandbox shares your computer’s kernel. <span class="more">The kernel is the core of the operating system. A virtual machine has a separate one.</span></p>
+        </div>
+
+        <h2>Commands</h2>
+        <label for="command">Command to run</label>
+        <input id="command" class="code" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="npm test" aria-describedby="command-error">
+        <p id="command-error" class="error"></p>
+        <div class="control" data-control="networkOn">
+          <div class="field">
+            <label for="install">Install command <span class="optional">(optional)</span></label>
+            <input id="install" class="code" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="npm install" aria-describedby="install-hint install-strength install-error">
+            <p id="install-error" class="error"></p>
+            <p id="install-hint" class="hint">Runs first, always with the network on, so that it can download packages. The same limits apply.</p>
+          </div>
+          <p class="strength" id="install-strength"></p>
+        </div>
+        <p id="no-npm" class="notice" hidden>npm is not available in the sandbox, because it is not in a folder the program may read. Node itself works.</p>
+
+        <h2>Permissions</h2>
+        <div class="key">
+          <p>The line beside each setting shows how firmly it holds on this computer.</p>
+          <dl>
+            <div data-label="enforced"><dt>enforced</dt><dd>The operating system blocks it.</dd></div>
+            <div data-label="watched"><dt>watched</dt><dd>The app measures it and steps in. Use can go over the limit first.</dd></div>
+            <div data-label="unavailable"><dt>not available here</dt><dd>This computer cannot do it.</dd></div>
+          </dl>
+        </div>
+
+        <h3 id="network-title">Network for the command</h3>
+        <div role="radiogroup" aria-labelledby="network-title">
+          <div class="control" data-control="networkOff">
+            <div class="field">
+              <label><input type="radio" name="network" value="off" checked aria-describedby="networkOff-strength"> No network</label>
+            </div>
+            <p class="strength" id="networkOff-strength"></p>
+          </div>
+          <div class="control" data-control="networkOn">
+            <div class="field">
+              <label><input type="radio" name="network" value="on" aria-describedby="networkOn-hint networkOn-strength"> Internet access</label>
+              <p id="networkOn-hint" class="hint">The program can then send anything it can read to anyone. This computer’s own services stay blocked.</p>
+            </div>
+            <p class="strength" id="networkOn-strength"></p>
+          </div>
+        </div>
+        <div id="setup-steps"></div>
+
+        <h3>Files</h3>
+        <div class="control" data-control="files">
+          <div class="field">
+            <label for="readable">Extra folder the program may read <span class="optional">(optional)</span></label>
+            <div class="line">
+              <input id="readable" autocomplete="off" spellcheck="false" aria-describedby="readable-hint files-strength readable-error">
+              <button type="button" data-browse="readable">Browse<span class="unseen"> for an extra folder</span></button>
+              <button type="button" id="readable-add">Add<span class="unseen"> this folder</span></button>
+            </div>
+            <p id="readable-error" class="error"></p>
+            <ul id="readable-list" class="plain" aria-label="Extra folders the program may read"></ul>
+            <p id="readable-hint" class="hint">The program can change only its own copy of the project. Your home folder stays hidden. The install command does not get extra folders.</p>
+          </div>
+          <p class="strength" id="files-strength"></p>
+        </div>
+        <details>
+          <summary>Folders it can always read</summary>
+          <p>The operating system’s own folders, and these, so that Node and other tools work:</p>
+          <ul id="tools"></ul>
+        </details>
+        <h3>Other programs</h3>
+        <div class="control" data-control="environment">
+          <div class="field"><p>Settings and passwords held by your other running programs stay hidden. This is always on.</p></div>
+          <p class="strength" id="environment-strength"></p>
+        </div>
+
+        <h2>Limits</h2>
+        <p>The run stops when it reaches one of these. Processor use is only slowed down.</p>
+        <div id="limits"></div>
+
+        <div id="notes-block" hidden>
+          <h2>Good to know on this computer</h2>
+          <ul id="notes"></ul>
+        </div>
+
+        <div class="go">
+          <p id="not-protected"><strong>The sandbox limits damage, but it does not make unknown code safe:</strong> a flaw in the operating system could still let a program out.</p>
+          <p id="form-error" class="error" role="alert"></p>
+          <button class="primary" id="start" aria-describedby="not-protected">Run in the sandbox</button>
+        </div>
+      </form>
+    </section>
+
+    <section id="view-run" aria-labelledby="run-title" hidden>
+      <h1 id="run-title" tabindex="-1">Running</h1>
+      <p id="run-problem" class="notice caution" hidden></p>
+      <dl class="facts">
+        <div><dt>Project</dt><dd id="run-source" class="code"></dd></div>
+        <div><dt>Command</dt><dd id="run-command" class="code"></dd></div>
+        <div><dt>Network</dt><dd id="run-network"></dd></div>
+      </dl>
+      <dl class="usage" id="usage"></dl>
+      <p class="line"><button type="button" id="stop" class="stop">Stop</button> <span id="run-error" class="error" role="alert"></span></p>
+      <h2 id="output-title">Output</h2>
+      <p class="hint">A bar on the left marks error output. Hidden characters are shown as codes such as \u{202E}.</p>
+      <div id="output" class="output" role="log" aria-live="off" aria-labelledby="output-title" tabindex="0"></div>
+    </section>
+
+    <section id="view-review" aria-labelledby="review-title" hidden>
+      <h1 id="review-title" tabindex="-1">Review the changes</h1>
+      <p id="review-ending"></p>
+      <p id="review-cut" class="notice caution" hidden></p>
+      <p id="review-problem" class="notice caution" hidden></p>
+      <p id="review-intro">Nothing has reached your own folder yet. Tick the files to keep.</p>
+      <form id="keep-form" novalidate>
+        <section id="risky-block" class="risky" aria-labelledby="risky-title" hidden>
+          <h2 id="risky-title"></h2>
+          <p>Your editor, Git, a package manager or the system could start some of these later, outside the sandbox. Others have a name that can mislead you. Look at each one before you tick it. The app knows many such files, but not all of them.</p>
+          <ul id="risky-files" class="files"></ul>
+        </section>
+        <section id="plain-block" aria-labelledby="plain-title" hidden>
+          <h2 id="plain-title"></h2>
+          <p class="line"><button type="button" id="tick-all">Tick all of these</button> <button type="button" id="tick-none">Untick all of these</button></p>
+          <ul id="plain-files" class="files"></ul>
+        </section>
+        <section id="fixed-block" aria-labelledby="fixed-title" hidden>
+          <h2 id="fixed-title"></h2>
+          <ul id="fixed-files" class="files"></ul>
+        </section>
+        <p id="no-changes" hidden>The program did not change any files.</p>
+        <div id="more-block" class="notice" hidden>
+          <p id="more-text"></p>
+          <button type="button" id="more">Show more files</button>
+        </div>
+        <div id="destination-block" hidden>
+          <label for="destination">Save the project in</label>
+          <div class="line">
+            <input id="destination" autocomplete="off" spellcheck="false" aria-describedby="destination-hint destination-error">
+            <button type="button" data-browse="destination">Browse<span class="unseen"> for a folder to save in</span></button>
+          </div>
+          <p id="destination-error" class="error"></p>
+          <p id="destination-hint" class="hint">Choose an empty folder, or type the path of a new one.</p>
+        </div>
+        <div class="go">
+          <p id="keep-count" role="status"></p>
+          <div id="keep-error" class="error" role="alert"></div>
+          <p class="line">
+            <button class="primary" id="keep">Keep the ticked files</button>
+            <button type="button" id="discard">Discard everything</button>
+          </p>
+        </div>
+      </form>
+      <details id="left-out" hidden>
+        <summary></summary>
+        <ul></ul>
+      </details>
+      <details>
+        <summary>Output of the run</summary>
+        <div id="review-output"></div>
+      </details>
+    </section>
+
+    <section id="view-result" aria-labelledby="result-title" hidden>
+      <h1 id="result-title" tabindex="-1"></h1>
+      <p id="result-text"></p>
+      <ul id="result-files" class="code"></ul>
+      <p id="result-error" class="error" role="alert"></p>
+      <p><button type="button" class="primary" id="again"></button></p>
+    </section>
+  </main>
+
+  <dialog id="picker" aria-labelledby="picker-title">
+    <h2 id="picker-title" tabindex="-1">Choose a folder</h2>
+    <p id="picker-path" class="code"></p>
+    <p id="picker-error" class="error" role="alert"></p>
+    <ul id="picker-folders" class="plain"></ul>
+    <p class="line">
+      <button type="button" class="primary" id="picker-choose">Choose this folder</button>
+      <button type="button" id="picker-cancel">Cancel</button>
+    </p>
+  </dialog>
+
+  <dialog id="confirm" aria-labelledby="confirm-title" aria-describedby="confirm-text">
+    <h2 id="confirm-title">Discard everything?</h2>
+    <p id="confirm-text">The copy and all its changes are deleted. Your own folder stays as it is.</p>
+    <p class="line">
+      <button type="button" id="confirm-cancel">Go back</button>
+      <button type="button" class="stop" id="confirm-discard">Discard everything</button>
+    </p>
+  </dialog>
+</body>
+</html>
