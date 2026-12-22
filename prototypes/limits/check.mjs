@@ -65,9 +65,8 @@ function prepare(mode, value, { limits, timeoutMs = 30000, targets, network = fa
 
   let command = [process.execPath, runner, jobFile];
   // Ubuntu lets only programs with a matching AppArmor profile create network sandboxes.
-  if (process.env.SANDBOX_CHECK_APPARMOR_PROFILE) {
-    command = ['aa-exec', '-p', process.env.SANDBOX_CHECK_APPARMOR_PROFILE, '--', ...command];
-  }
+  // The profile has to match a file path: from 26.04 on, aa-exec no longer lifts the block.
+  if (process.env.SANDBOX_CHECK_LAUNCHER) command.unshift(process.env.SANDBOX_CHECK_LAUNCHER);
   let unit;
   if (process.platform === 'linux' && limits) {
     unit = `sandbox-check-${id}`;
@@ -136,6 +135,10 @@ async function checkIsolation() {
   }
 
   const net2 = online.report('escape');
+  if (process.env.SANDBOX_CHECK_NO_NETWORK) {
+    record('Network on: refused clearly when this computer does not allow it', Boolean(online.outcome.error && !net2), brief(online.outcome));
+    return;
+  }
   record('Network on: the internet works, this computer stays blocked',
     Boolean(net2 && net2.internet === 'connected' && net2.names === 'resolved' && !['localhost', 'localNetwork', 'readHome'].some((key) => open.has(net2[key]))),
     net2 ? `internet: ${net2.internet}, names: ${net2.names}, localhost: ${net2.localhost}, local network address: ${net2.localNetwork}, home: ${net2.readHome}` : brief(online.outcome));
