@@ -50,7 +50,8 @@
       "the first count is done before `ready`, so early growth is seen",
       "stops at too many entries and at too little free space",
       "does not count what a link leads to",
-      "is silent after stop, also in the middle of a count"
+      "is silent after stop, also in the middle of a count",
+      "stops when a part of the folder stays hidden, but not when it happens once"
     ],
     "test/unit/keep.test.mjs": [
       "writes the chosen changes and only those, and backs up the originals",
@@ -69,7 +70,8 @@
       "a GitHub project goes into a new or an empty folder only",
       "names that differ only by case collide only on a disk that ignores case",
       "a full disk stops Keep cleanly, and it can be finished later",
-      "works on a disk without hard links"
+      "works on a disk without hard links",
+      "a folder project cannot be written over the state root"
     ],
     "test/unit/macos.test.mjs": [
       "only processes that carry the marker are selected",

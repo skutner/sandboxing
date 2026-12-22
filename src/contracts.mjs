@@ -257,8 +257,8 @@ export const FILE_CAPS = Object.freeze({ entries: 250000, bytes: 10 * 1024 ** 3,
  * @property {boolean} keepable
  * @property {string} [reason] why it cannot be kept
  *
- * @typedef {{ sealId: string, changes: Change[], skipped: Skipped[], tooLarge: boolean }} Seal
- *   With `tooLarge`, the only choice is Discard.
+ * @typedef {{ sealId: string, sourceKind: 'folder' | 'github', changes: Change[], skipped: Skipped[], tooLarge: boolean }} Seal
+ *   With `tooLarge`, the only choice is Discard. Keep needs the seal exactly as it was made.
  * @typedef {{ path: string, reason: string }} Conflict
  *
  * @typedef {object} Diff
