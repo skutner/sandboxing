@@ -59,6 +59,23 @@ jobs:
           for _ in $(seq 20); do [ -S "/run/user/$(id -u)/bus" ] && break; sleep 0.5; done
           echo "Controllers handed to the user: $(cat "/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/cgroup.controllers")" | tee -a "$GITHUB_STEP_SUMMARY"
       - run: npm run check:limits
+      - name: Give only this program an AppArmor profile that allows network sandboxes
+        if: always()
+        run: |
+          sudo tee /etc/apparmor.d/sandboxing-runner > /dev/null <<'PROFILE'
+          abi <abi/4.0>,
+          include <tunables/global>
+          profile sandboxing-runner flags=(unconfined) {
+            userns,
+          }
+          PROFILE
+          sudo apparmor_parser -r /etc/apparmor.d/sandboxing-runner
+          ls /etc/apparmor.d | grep -i -E 'unshare|slirp|bwrap' || true
+      - name: Repeat the checks with that profile
+        if: always()
+        env:
+          SANDBOX_CHECK_APPARMOR_PROFILE: sandboxing-runner
+        run: npm run check:limits
 
   windows:
     runs-on: windows-11-arm
@@ -77,3 +94,16 @@ jobs:
           $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole('Administrators')
           "Windows $($v.EditionID) $($v.DisplayVersion), build $($v.CurrentBuild).$($v.UBR), administrator: $admin, session: $((Get-Process -Id $PID).SessionId)" | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
       - run: npm run check:limits
+      - name: Repeat the checks without administrator rights
+        if: always()
+        shell: pwsh
+        run: |
+          $out = Join-Path $env:TEMP 'without-admin.txt'
+          $node = (Get-Command node).Source
+          $script = Join-Path $env:TEMP 'without-admin.cmd'
+          "@cd /d `"$PWD`"`r`n@`"$node`" prototypes\limits\check.mjs > `"$out`" 2>&1`r`n@echo exit=%ERRORLEVEL%>> `"$out`"" | Set-Content -Encoding ascii $script
+          runas /trustlevel:0x20000 "cmd.exe /d /c `"$script`""
+          foreach ($i in 1..120) { Start-Sleep 1; if ((Test-Path $out) -and (Select-String -Quiet '^exit=' $out)) { break } }
+          if (-not (Test-Path $out)) { Write-Error 'The check did not start'; exit 1 }
+          Get-Content $out
+          if (-not (Select-String -Quiet '^exit=0' $out)) { exit 1 }

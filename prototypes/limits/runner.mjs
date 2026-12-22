@@ -33,7 +33,7 @@ async function collect(stream) {
 const containment = {
   darwin: () => ({ type: 'seatbelt', config: { extraMachLookups: [job.marker] } }),
   // Node resolves every parent of a script file, up to the drive root.
-  win32: () => ({ type: 'processcontainer', config: { filesystem: { enumeratePaths: [path.parse(job.workspace).root] } } }),
+  win32: () => ({ type: 'processcontainer', config: { filesystem: { enumeratePaths: job.enumeratePaths ?? [path.parse(job.workspace).root] } } }),
   linux: () => ({ type: 'bubblewrap' }),
 };
 // Windows programs that load USER32, Node included, cannot start with the UI turned off.
@@ -57,7 +57,7 @@ try {
   const child = await spawn({
     command: job.command,
     workingDirectory: job.workspace,
-    filesystem: { readwritePaths: [job.workspace], readonlyPaths: job.readonlyPaths },
+    filesystem: { readwritePaths: [job.workspace], readonlyPaths: job.readonlyPaths, deniedPaths: job.deniedPaths },
     network: { egress: { default: job.network ? 'allow' : 'deny' }, ingress: { default: 'deny', hostLoopback: 'deny' } },
     ui,
     environment: job.environment,

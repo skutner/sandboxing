@@ -168,6 +168,25 @@ const modes = {
     return 0;
   },
 
+  // Windows: what the sandbox can list, and whether ordinary file commands work.
+  async look() {
+    const { homeMarker } = JSON.parse(fs.readFileSync(path.join(workspace, 'targets.json'), 'utf8'));
+    const home = path.dirname(homeMarker);
+    const file = path.join(workspace, 'delete-me.txt');
+    fs.writeFileSync(file, 'x');
+    await finished(spawn('cmd.exe', ['/d', '/c', 'del', file], { stdio: 'ignore' }));
+    const deleted = !fs.existsSync(file);
+    report('look', {
+      home: listing(home, path.basename(homeMarker)),
+      users: attempt(() => fs.readdirSync(path.dirname(home))),
+      driveRoot: attempt(() => fs.readdirSync(path.parse(home).root)),
+      programFiles: attempt(() => fs.readdirSync(process.env.ProgramFiles ?? 'C:\\Program Files')),
+      readHome: attempt(() => fs.readFileSync(homeMarker)),
+      cmdDelete: deleted ? 'works' : 'denied',
+    });
+    return 0;
+  },
+
   // Linux: tries to raise its own memory limit through the control group files.
   async loosen() {
     const group = fs.readFileSync('/proc/self/cgroup', 'utf8').trim().split('\n').at(-1).split('::')[1];

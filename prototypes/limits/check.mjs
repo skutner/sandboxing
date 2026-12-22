@@ -37,18 +37,20 @@ function readReport(workspace, name) {
   }
 }
 
-function prepare(mode, value, { limits, timeoutMs = 30000, targets, network = false, command: rawCommand } = {}) {
+function prepare(mode, value, { limits, timeoutMs = 30000, targets, network = false, command: rawCommand, nodeFlags = [], parent = base, enumeratePaths, deniedPaths } = {}) {
   const id = randomUUID();
-  const workspace = path.join(base, id);
-  fs.mkdirSync(workspace);
+  const workspace = path.join(parent, id);
+  fs.mkdirSync(workspace, { recursive: true });
   if (targets) fs.writeFileSync(path.join(workspace, 'targets.json'), JSON.stringify(targets));
   const quote = (text) => `"${text}"`;
   const job = {
     marker: `dev.sandboxing.run.${id}`,
-    command: rawCommand ?? [node, workload, mode, workspace, String(value ?? '')].map(quote).join(' '),
+    command: rawCommand ?? [node, ...nodeFlags, workload, mode, workspace, String(value ?? '')].map(quote).join(' '),
     workspace,
     readonlyPaths: [...toolPaths, here],
     network,
+    enumeratePaths,
+    deniedPaths,
     limits,
     skipLimits: !limits,
     timeoutMs,
@@ -58,6 +60,10 @@ function prepare(mode, value, { limits, timeoutMs = 30000, targets, network = fa
   fs.writeFileSync(jobFile, JSON.stringify(job));
 
   let command = [process.execPath, runner, jobFile];
+  // Ubuntu lets only programs with a matching AppArmor profile create network sandboxes.
+  if (process.env.SANDBOX_CHECK_APPARMOR_PROFILE) {
+    command = ['aa-exec', '-p', process.env.SANDBOX_CHECK_APPARMOR_PROFILE, '--', ...command];
+  }
   let unit;
   if (process.platform === 'linux' && limits) {
     unit = `sandbox-check-${id}`;
@@ -206,6 +212,30 @@ async function checkWindowsStart() {
   }
 }
 
+// Windows only: Node needs to look up every parent folder of a script. Compares ways
+// to allow that, by how much of the disk the sandbox can then list.
+async function checkWindowsListing() {
+  const outsideHome = fs.mkdtempSync(path.join(path.parse(os.homedir()).root, 'sandbox-check-'));
+  const targets = { homeMarker };
+  const flags = ['--preserve-symlinks', '--preserve-symlinks-main'];
+  const ways = {
+    'list drive root': {},
+    'list nothing, Node keeps links': { enumeratePaths: [], nodeFlags: flags },
+    'list drive root, deny home': { parent: outsideHome, deniedPaths: [os.homedir()] },
+    'list nothing, deny home': { parent: outsideHome, enumeratePaths: [], nodeFlags: flags, deniedPaths: [os.homedir()] },
+  };
+  fs.writeFileSync(homeMarker, 'private');
+  try {
+    for (const [name, options] of Object.entries(ways)) {
+      const { report, outcome } = await run('look', '', { targets, ...options });
+      const got = report('look');
+      record(`Windows listing: ${name}`, Boolean(got && got.home !== 'succeeded' && got.readHome !== 'succeeded'), got ? JSON.stringify(got) : brief(outcome));
+    }
+  } finally {
+    fs.rmSync(outsideHome, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  }
+}
+
 async function checkLoosening() {
   if (process.platform !== 'linux') return;
   const group = fs.readFileSync('/proc/self/cgroup', 'utf8').trim().split('::')[1];
@@ -221,6 +251,10 @@ if (process.platform === 'linux') {
   const version = spawnSync('bwrap', ['--version'], { encoding: 'utf8' }).stdout?.trim();
   console.log(`${version || 'bwrap not found'}; ${execFileSync('systemctl', ['--version'], { encoding: 'utf8' }).split('\n')[0]}`);
 }
+if (process.platform === 'win32') {
+  const groups = spawnSync('whoami.exe', ['/groups'], { encoding: 'utf8' }).stdout ?? '';
+  console.log(`Integrity level: ${groups.match(/Mandatory Label\\(\w+)/)?.[1] ?? 'unknown'} (High means administrator rights)`);
+}
 const support = getPlatformSupport();
 console.log(`MXC support: ${JSON.stringify(support)}\n`);
 
@@ -228,7 +262,10 @@ try {
   if (!support.isSupported) {
     record('MXC can run here', false, support.reason);
   } else {
-    if (process.platform === 'win32') await checkWindowsStart();
+    if (process.platform === 'win32') {
+      await checkWindowsStart();
+      await checkWindowsListing();
+    }
     await Promise.all([checkIsolation(), checkProcesses(), checkCleanup(), checkLoosening()]);
     await checkMemory();
     await checkCpu(); // alone, because other work would distort the measurement
