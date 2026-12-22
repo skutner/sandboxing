@@ -69,7 +69,8 @@ describe('limits', { concurrency: true }, () => {
     const { ending } = await run.done;
     assert.equal(ending, 'exited');
     assert.ok(run.seen.length >= 2, JSON.stringify(run.seen));
-    const { memoryMb, processes } = run.seen.at(-1);
+    // The last report can come just after the program ended, so the highest one counts.
+    const { memoryMb, processes } = run.seen.reduce((most, now) => (now.memoryMb > most.memoryMb ? now : most));
     assert.ok(memoryMb >= 200 && memoryMb < 512, JSON.stringify(run.seen));
     assert.ok(processes >= 1 && processes < 64, JSON.stringify(run.seen));
   });
