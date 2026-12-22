@@ -280,7 +280,7 @@ P1 starts after the coordinator hands over `prototypes/limits` and the workflow.
 | timeSeconds | 600 | 5 to 86400 |
 | diskMb (growth) | 2048 | 50 to free space minus 1 GB |
 
-**Runner protocol**: JSON lines, 1 MB maximum. In: `start`, `stop`; end-of-file means the app died. Out: `ready` (with limits read back), `output { stream, base64 }`, `ended { exitCode, timedOut, stoppedFor, usage, warnings }`. Exit without `ended` is `runner-lost`.
+**Runner protocol**: JSON lines, 1 MB maximum. In: `start`, `stop`; end-of-file means the app died. Out: `ready` (with limits read back), `output { stream, base64 }`, `usage { memoryMb, processes }` once a second, `ended { exitCode, timedOut, stoppedFor, usage, warnings }`. Exit without `ended` is `runner-lost`.
 
 **Workspace**
 - `copyIn(source, work) -> { manifest, skipped[], heldBack[] }`

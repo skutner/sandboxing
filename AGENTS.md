@@ -31,7 +31,7 @@ A local app that runs a project, from a folder or a GitHub URL, inside a light O
 - One sandbox test needs a Node inside the home folder, as from nvm. `SANDBOXING_TEST_NODE=<path to node>` can name one.
 - `node test/fixtures/fake-manager.mjs serve` shows the page with made-up data, without a sandbox.
 
-To try the app without touching your own `~/.sandboxing`, start it with `HOME` set to an empty folder.
+To try the app on macOS or Linux without touching your own `~/.sandboxing`, start it with `HOME` set to an empty folder.
 
 ## Architecture
 
