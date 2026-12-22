@@ -1,0 +1,5 @@
+abi <abi/4.0>,
+include <tunables/global>
+profile sandboxing-launch /usr/local/libexec/sandboxing-launch flags=(unconfined) {
+  userns,
+}

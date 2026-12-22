@@ -1,0 +1,87 @@
+(version 1)
+(deny default)
+;; --- baseline (required for any process to start) ---
+(allow process-fork)
+(allow process-exec)
+(allow signal (target same-sandbox))
+(allow sysctl-read)
+(allow file-read-metadata)
+(allow mach-lookup
+    (global-name "com.apple.system.notification_center")
+    (global-name "com.apple.system.logger")
+    (global-name "com.apple.distributed_notifications@Uv3")
+    (global-name "com.apple.CoreServices.coreservicesd")
+    (global-name "com.apple.FSEvents"))
+;; --- read-only access to system locations ---
+;; `/` itself must be readable as data so the shell / loader can resolve
+;; path lookups; without this the kernel kills the child during exec.
+(allow file-read-data (literal "/"))
+(allow file-read*
+    (subpath "/bin")
+    (subpath "/sbin")
+    (subpath "/usr/bin")
+    (subpath "/usr/sbin")
+    (subpath "/usr/lib")
+    (subpath "/usr/libexec")
+    (subpath "/usr/share")
+    (subpath "/System")
+    (subpath "/Library")
+    (subpath "/private/var/db/timezone")
+    (subpath "/private/var/db/dyld")
+    (subpath "/private/var/select")
+    (subpath "/private/etc"))
+;; Standard bit-bucket / entropy devices — read+write because shell
+;; redirections (`>/dev/null`, `</dev/urandom`) need both directions.
+;; Writes to /dev/null and /dev/zero are discarded; /dev/random and
+;; /dev/urandom write to the entropy pool, which is harmless.
+(allow file-read* file-write*
+    (literal "/dev/null")
+    (literal "/dev/zero")
+    (literal "/dev/random")
+    (literal "/dev/urandom"))
+;; --- active developer directory (xcrun shims in /usr/bin) ---
+(allow file-read* (subpath "/Library/Developer/CommandLineTools"))
+;; --- controlling terminal and sandbox-allocated pseudo-terminals ---
+(allow file-read* file-write* file-ioctl (literal "/dev/tty"))
+(allow file-read* file-write* file-ioctl
+    (require-all
+        (regex #"^/dev/ttys[0-9]+$")
+        (extension "com.apple.sandbox.pty")))
+(allow file-read* (subpath "/dev/fd"))
+;; --- policy.readonlyPaths / policy.readwritePaths (shallow-to-deep) ---
+(allow file-read*
+    (subpath "/private/tmp/mxc-golden/tools")
+)
+(deny file-write* network-bind network-outbound
+    (subpath "/private/tmp/mxc-golden/tools")
+)
+(allow file-read* file-write* network-bind network-outbound
+    (subpath "/private/tmp/mxc-golden/box/work")
+)
+(allow file-read* file-write* network-bind network-outbound
+    (subpath "/private/tmp/mxc-golden/box/home")
+)
+;; --- network: default-deny egress (no general outbound grant) ---
+;; --- nestedPty: allow inner process to allocate its own pty ---
+(allow pseudo-tty)
+(allow file-read* file-write* file-ioctl
+    (literal "/dev/ptmx"))
+;; --- keychainAccess=false: deny Keychain servers ---
+(deny mach-lookup
+    (global-name "com.apple.SecurityServer")
+    (global-name-prefix "com.apple.securityd")
+)
+;; --- extraMachLookups: caller-provided Mach services ---
+(allow mach-lookup
+    (global-name "dev.sandboxing.run.00000000-0000-4000-8000-000000000000")
+)
+;; --- ui.disable: deny WindowServer + related ---
+(deny mach-lookup
+    (global-name "com.apple.windowserver.active")
+    (global-name "com.apple.windowserver.session")
+    (global-name "com.apple.coreservices.launchservicesd")
+)
+;; --- ui.clipboard=none: deny pasteboard servers ---
+(deny mach-lookup (global-name-prefix "com.apple.pasteboard."))
+;; --- ui.injection=false: deny HID iokit access ---
+(deny iokit-open (iokit-user-client-class "IOHIDLibUserClient"))

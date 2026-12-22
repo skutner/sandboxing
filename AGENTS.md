@@ -8,7 +8,7 @@ A local app that runs a project, from a folder or a GitHub URL, inside a light O
 
 ## Decisions (2026-12-22)
 
-- **Engine:** `@microsoft/mxc-sdk` provides the isolation (bubblewrap, Seatbelt, ProcessContainer), behind a small adapter so that it can be replaced. Do not write a sandbox engine here.
+- **Engine:** `@microsoft/mxc-sdk` provides the isolation (bubblewrap, Seatbelt, ProcessContainer), behind a small adapter so that it can be replaced. Do not write a sandbox engine here. On macOS, MXC still applies the sandbox, starts the program and cleans up, but the profile is ours (`src/engine/seatbelt.mjs`), because MXC 1.3.0's own profile lets sandboxed code read the environment of the user's other programs and see which files change in the home folder. Never upgrade MXC by its version number alone: run `test/sandbox/seatbelt-drift.test.mjs`, read every difference, change the golden files and the builder together, rerun every macOS check, and only then change `REVIEWED_VERSION` in `src/engine/mxc.mjs`.
 - **Stack:** JavaScript ES modules on Node.js 24 or later, npm, and `node:test`. No TypeScript.
 - **Order:** prove the resource limits around MXC on each OS before building any interface.
 - **Test hosts:** Windows and Linux tests run in GitHub Actions. macOS tests run locally.

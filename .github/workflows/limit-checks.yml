@@ -5,6 +5,10 @@ on:
     paths:
       - ".github/workflows/limit-checks.yml"
       - "prototypes/**"
+      - "src/**"
+      - "setup/**"
+      - "test/**"
+      - "package.json"
       - "package-lock.json"
   workflow_dispatch:
 
@@ -18,7 +22,7 @@ jobs:
       matrix:
         os: [ubuntu-24.04, ubuntu-26.04]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -38,18 +42,11 @@ jobs:
             echo "bubblewrap is blocked until an administrator allows it" | tee -a "$GITHUB_STEP_SUMMARY"
           fi
           ls /etc/apparmor.d | grep -i bwrap || echo "no AppArmor profile for bwrap"
-      - name: Allow bubblewrap to create user namespaces
+      - name: Allow bubblewrap to create user namespaces, with the commands that the app shows
         if: env.BWRAP_WORKS != 'yes'
         run: |
-          sudo tee /etc/apparmor.d/bwrap > /dev/null <<'PROFILE'
-          abi <abi/4.0>,
-          include <tunables/global>
-          profile bwrap /usr/bin/bwrap flags=(unconfined) {
-            userns,
-            include if exists <local/bwrap>
-          }
-          PROFILE
-          sudo apparmor_parser -r /etc/apparmor.d/bwrap
+          node --input-type=module -e "import { bubblewrapStep } from './src/limits/linux.mjs'; console.log(bubblewrapStep().commands.join('\n'))" > "$RUNNER_TEMP/bubblewrap.sh"
+          sh -ex "$RUNNER_TEMP/bubblewrap.sh"
           bwrap --unshare-all --ro-bind / / true
       - name: Start a systemd user session, as a desktop login would
         run: |
@@ -58,35 +55,45 @@ jobs:
           echo "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus" >> "$GITHUB_ENV"
           for _ in $(seq 20); do [ -S "/run/user/$(id -u)/bus" ] && break; sleep 0.5; done
           echo "Controllers handed to the user: $(cat "/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/cgroup.controllers")" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Unit tests before the network setup
+        if: always()
+        run: npm test
+      - name: Sandbox tests before the network setup
+        if: always()
+        run: npm run test:sandbox
       - name: Checks before the network setup
+        if: always()
         env:
           SANDBOX_CHECK_NO_NETWORK: "1"
         run: npm run check:limits
-      - name: Let one launcher create network sandboxes (a one-time administrator step)
+      - name: Let one launcher create network sandboxes, with the commands that the app shows
         if: always()
         run: |
-          sudo install -d /usr/local/libexec
-          printf '#!/bin/sh\nexec "$@"\n' | sudo tee /usr/local/libexec/sandboxing-launch > /dev/null
-          sudo chmod 755 /usr/local/libexec/sandboxing-launch
-          sudo tee /etc/apparmor.d/sandboxing-launch > /dev/null <<'PROFILE'
-          abi <abi/4.0>,
-          include <tunables/global>
-          profile sandboxing-launch /usr/local/libexec/sandboxing-launch flags=(unconfined) {
-            userns,
-          }
-          PROFILE
-          sudo apparmor_parser -r /etc/apparmor.d/sandboxing-launch
+          node --input-type=module -e "import { networkSetup } from './src/limits/index.mjs'; console.log(JSON.stringify(networkSetup()))" > "$RUNNER_TEMP/setup.json"
+          jq -r '.steps[].commands[]' "$RUNNER_TEMP/setup.json" > "$RUNNER_TEMP/setup.sh"
+          jq -r '.steps[].undo[]' "$RUNNER_TEMP/setup.json" > "$RUNNER_TEMP/undo.sh"
+          test -s "$RUNNER_TEMP/setup.sh"
+          sh -ex "$RUNNER_TEMP/setup.sh"
           /usr/local/libexec/sandboxing-launch cat /proc/self/attr/current
           /usr/local/libexec/sandboxing-launch unshare --user --map-current-user --net true && echo "network namespaces work"
+      - name: Unit tests after the network setup
+        if: always()
+        run: npm test
+      - name: Sandbox tests after the network setup
+        if: always()
+        run: npm run test:sandbox
       - name: Checks after the network setup
         if: always()
-        env:
-          SANDBOX_CHECK_LAUNCHER: /usr/local/libexec/sandboxing-launch
         run: npm run check:limits
+      - name: The commands that remove the launcher work too
+        if: always()
+        run: |
+          sh -ex "$RUNNER_TEMP/undo.sh"
+          node --input-type=module -e "import { networkSetup } from './src/limits/index.mjs'; const { state } = networkSetup(); console.log(state); process.exit(state === 'missing' ? 0 : 1)"
 
   windows:
     runs-on: windows-11-arm
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -100,17 +107,27 @@ jobs:
           $v = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
           $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole('Administrators')
           "Windows $($v.EditionID) $($v.DisplayVersion), build $($v.CurrentBuild).$($v.UBR), administrator: $admin, session: $((Get-Process -Id $PID).SessionId)" | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
-      - run: npm run check:limits
-      - name: Repeat the checks with the administrators group disabled
+      - name: Unit tests
+        run: npm test
+      - name: Sandbox tests
+        if: always()
+        run: npm run test:sandbox
+      - name: Checks
+        if: always()
+        run: npm run check:limits
+      - name: Repeat the sandbox tests and checks with the administrators group disabled
         if: always()
         shell: pwsh
         run: |
           $out = Join-Path $env:TEMP 'without-admin.txt'
-          $node = (Get-Command node).Source
+          $npm = (Get-Command npm.cmd).Source
           $script = Join-Path $env:TEMP 'without-admin.cmd'
-          "@cd /d `"$PWD`"`r`n@`"$node`" prototypes\limits\check.mjs > `"$out`" 2>&1`r`n@>> `"$out`" echo exit=%ERRORLEVEL%" | Set-Content -Encoding ascii $script
+          # The redirection comes first: "echo exit=0>>file" would read the 0 as a stream number.
+          $lines = "@cd /d `"$PWD`"", "@call `"$npm`" run test:sandbox > `"$out`" 2>&1", "@>> `"$out`" echo tests=%ERRORLEVEL%",
+            "@call `"$npm`" run check:limits >> `"$out`" 2>&1", "@>> `"$out`" echo exit=%ERRORLEVEL%"
+          $lines -join "`r`n" | Set-Content -Encoding ascii $script
           runas /trustlevel:0x20000 "cmd.exe /d /c `"$script`""
-          foreach ($i in 1..120) { Start-Sleep 1; if ((Test-Path $out) -and (Select-String -Quiet '^exit=' $out)) { break } }
+          foreach ($i in 1..300) { Start-Sleep 1; if ((Test-Path $out) -and (Select-String -Quiet '^exit=' $out)) { break } }
           if (-not (Test-Path $out)) { Write-Error 'The check did not start'; exit 1 }
           Get-Content $out
-          if (-not (Select-String -Quiet '^exit=0' $out)) { exit 1 }
+          if (-not ((Select-String -Quiet '^tests=0' $out) -and (Select-String -Quiet '^exit=0' $out))) { exit 1 }

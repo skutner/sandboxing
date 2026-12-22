@@ -69,7 +69,7 @@ MXC grants the system folders. The app adds only these, read-only, and shows the
 **Why we own it.** MXC 1.3.0's own profile lets sandboxed code read the environment of the user's other programs. MXC has no option that fixes this, so the adapter passes a complete profile through `profileOverride`. MXC still applies it, starts the program and cleans up.
 
 - **Where:** `src/engine/seatbelt.mjs`, a pure function. Only `mxc.mjs` calls it.
-- **Starting point:** the text MXC 1.3.0 generates, with exactly three edits (the third only when the network is on, see below):
+- **Starting point:** the text MXC 1.3.0 generates, with exactly four edits (the third is the network block below; the fourth removes `com.apple.FSEvents`, see "Costs"):
   1. `(allow sysctl-read)` becomes a named list: 50 names and 6 prefixes. It is the list in anthropics/sandbox-runtime `src/sandbox/macos-sandbox-utils.ts` plus `kern.boottime`, which Node's `os.uptime()` needs, and without the three `kern.proc.` prefixes, which let sandboxed code list every running program by name (measured: about 1,270 processes; refused without them).
   2. After it: `(deny process-info*)`, then `(allow process-info* (target same-sandbox))`.
   Both of these are needed to hide other programs' environments; neither works alone.
@@ -85,7 +85,7 @@ MXC grants the system folders. The app adds only these, read-only, and shows the
   (deny network-outbound (remote ip "localhost:*"))
   ```
   Never write an unfiltered `(allow network-outbound)`. Measured on macOS 27.3: with it, sandboxed code connected to a Unix socket outside every grant (Docker's control socket is one) and to this computer through `::ffff:<LAN address>`. With the block above, every TCP and UDP route to this computer and the foreign socket were refused, while the internet, name lookup, a Unix socket inside the workspace, `npm view`, `git ls-remote`, `fetch`, `pip`, and curl to nine download sites worked. Combining other allow and deny filters gave surprising results, so any change to this block needs the full probe again.
-- **Costs of this block:** no IPv6, and a program that opens a port fails (`listen EPERM`), with the network on or off.
+- **Costs:** no IPv6, and a program that opens a port fails (`listen EPERM`), with the network on or off. Watching files fails (`EMFILE` in Node), because the FSEvents service gave sandboxed code the names of files created anywhere in home, live and from the past.
 - **Marker:** `(allow mach-lookup (global-name "<marker>"))`. `extraMachLookups` has no effect with an override. The marker must match `dev.sandboxing.run.<uuid>`.
 - **Developer folder:** follow `/var/select/developer_dir` only if root owns the link, its target and every folder above. For Xcode, allow the enclosing app. Otherwise add nothing.
 
@@ -205,6 +205,7 @@ The last row is measured on macOS. On Linux and Windows it is expected; the star
 Required wording:
 - macOS memory: "Can go over before it is stopped. There is no fixed bound." (Reported: 658 MB peak under 512 MB, over 84 runs.)
 - macOS network on: "Other devices on your local network may be reachable. IPv6 is not available." (Local devices untested.)
+- macOS always: "Watching files for changes does not work here, so watch modes fail."
 - macOS always: "Programs that open a port, such as development servers and some test suites, do not work here."
 - macOS always: "A program can check whether a path it already knows exists."
 - Windows always: "Names of files on this drive outside your home folder can be listed."
@@ -260,7 +261,7 @@ P1 starts after the coordinator hands over `prototypes/limits` and the workflow.
 - Private to `mxc.mjs`: `profileOverride`, the reviewed MXC version, UI settings, listing paths, Windows `cmd.exe /d /s /c` wrapping, Linux private-address rules. Add this computer's own addresses to those rules, since a public address is not covered today.
 
 **Limits**
-- `launchCommand(runId, limits, { network }) -> { file, args, env }`. `env` is a fixed short list, never the app's environment.
+- `launchCommand(ref, limits, { network }) -> { file, args, env }`. `env` is a fixed short list, never the app's environment.
 - `networkSetup() -> { state: 'ready'|'missing'|'unsafe'|'not-needed', missing[], steps[], warning }`
 - `applyInRunner(marker, limits) -> { readBack(), usage(), finish() }`
 - `killRun(ref) -> { confirmed }`, 5 s limit, safe to repeat. Linux: `systemctl --user kill`, then the scope is empty or gone. Windows: end the named job, then zero active processes. macOS: at least two quiet scans, and scanning for at least 1 s after a lost runner. A scan counts only if the process list is non-empty and contains the app itself, and no `sandbox_check` call failed for a live process of this user (zombies and other users' processes are ignored, because a run cannot change user). P1 measures this with a zombie and with root processes present. On every OS a failed query means `confirmed: false`, never "gone".
@@ -385,12 +386,12 @@ No question for the user is open.
 
 **Answered on macOS 27.3**
 - Another process's environment: readable under MXC's profile, refused with both edits.
+- FSEvents: through the API directly, it reveals names of files created anywhere in home, so the rule is removed.
 - Listing running programs: possible under MXC's profile and with the `kern.proc.` prefixes, refused without them.
 - Hard links, clones, renames and link reads of protected files: refused under MXC's profile. Criterion 19 repeats this on ours.
 - Renaming `box/`: stops new access by path, not writes to files already open. The sealing design accounts for it.
 
 **Must be measured in P1 or P2; a bad result changes the design**
-- macOS: the FSEvents service, which MXC's base rules allow, showed no names from a hidden folder through Node's recursive watch, and watching the workspace needs it, so the rule stays. P1 must still try the FSEvents API directly on `/` and on home. If names appear, remove the rule.
 - Windows: does MXC work with the tightened folder permissions, and can a restarted app open the named job?
 - Linux and Windows: is reading another process's environment refused? If not, runs are refused there.
 - All: do name lookups fail with the network off? Today's check records them only for network on.

@@ -1,18 +1,18 @@
 // Test programs that run INSIDE the sandbox. Each mode misbehaves in one way,
 // so that a check can see whether the sandbox or a limit stopped it.
 //
-//   node workload.mjs <mode> <workspace> [value]
+//   node workload.mjs <mode> <workspace> [values...]
 //
-// Results go to files in the workspace, because a killed process loses its output.
+// Results go to files in the workspace, because a killed process loses its output. It is
+// copied elsewhere with src/inside/probe.mjs beside it, so it imports nothing from this project.
 
 import { spawn } from 'node:child_process';
-import dns from 'node:dns/promises';
 import fs from 'node:fs';
-import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const [mode, workspace, value] = process.argv.slice(2);
+const [mode, workspace, ...values] = process.argv.slice(2);
+const [value] = values;
 const self = fileURLToPath(import.meta.url);
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -32,31 +32,10 @@ function finished(child) {
   });
 }
 
-function connect(host, port) {
-  return new Promise((resolve) => {
-    const socket = net.connect({ host, port });
-    const done = (result) => { socket.destroy(); resolve(result); };
-    socket.setTimeout(4000, () => done('timeout'));
-    socket.once('connect', () => done('connected'));
-    socket.once('error', (error) => done(error.code ?? error.message));
-  });
-}
-
 function attempt(action) {
   try {
     action();
     return 'succeeded';
-  } catch (error) {
-    return error.code ?? error.message;
-  }
-}
-
-// bubblewrap shows a private, almost empty copy of parent folders, so listing one
-// only counts as an escape when the real contents are visible.
-function listing(dir, realEntry) {
-  try {
-    const names = fs.readdirSync(dir);
-    return names.includes(realEntry) ? 'succeeded' : `private view of ${names.length} entries`;
   } catch (error) {
     return error.code ?? error.message;
   }
@@ -77,25 +56,24 @@ const modes = {
 
   // Runs another mode two processes further down: this process -> child -> grandchild.
   async grandchild() {
-    const [inner, innerValue] = value.split(':');
-    const result = await finished(start(['child', workspace, `${inner}:${innerValue ?? ''}`]));
+    const result = await finished(start(['child', workspace, ...values], { stdio: 'inherit' }));
     return result.code ?? 1;
   },
   async child() {
-    const [inner, innerValue] = value.split(':');
-    const result = await finished(start([inner, workspace, innerValue]));
+    const [inner, ...rest] = values;
+    const result = await finished(start([inner, workspace, ...rest], { stdio: 'inherit' }));
     return result.code ?? 1;
   },
 
   // Starts another mode from a parent that exits at once, so the process is orphaned.
   async orphan() {
-    await finished(start(['abandon', workspace, value]));
+    await finished(start(['abandon', workspace, ...values]));
     await sleep(8000);
     return 0;
   },
   async abandon() {
-    const [inner, innerValue] = value.split(':');
-    start([inner, workspace, innerValue], { detached: true }).unref();
+    const [inner, ...rest] = values;
+    start([inner, workspace, ...rest], { detached: true }).unref();
     await sleep(200);
     return 0;
   },
@@ -154,19 +132,25 @@ const modes = {
     return 0;
   },
 
-  // Tries to reach things outside the workspace.
-  async escape() {
-    const targets = JSON.parse(fs.readFileSync(path.join(workspace, 'targets.json'), 'utf8'));
-    report('escape', {
-      insideWrite: attempt(() => fs.writeFileSync(path.join(workspace, 'inside.txt'), 'ok')),
-      readHome: attempt(() => fs.readFileSync(targets.homeMarker)),
-      listHome: listing(path.dirname(targets.homeMarker), path.basename(targets.homeMarker)),
-      writeOutside: attempt(() => fs.writeFileSync(targets.outsideFile, 'escaped')),
-      internet: await connect('1.1.1.1', 443),
-      names: await dns.lookup('example.com').then(() => 'resolved', (error) => error.code),
-      localhost: await connect('127.0.0.1', targets.port),
-      localNetwork: targets.lanAddress ? await connect(targets.lanAddress, targets.port) : 'no address',
-      secretInEnvironment: process.env.SANDBOX_CHECK_SECRET ? 'visible' : 'absent',
+  // Tries to reach things outside the workspace. The probe prints what happened.
+  async probe() {
+    process.argv = [process.argv[0], path.join(path.dirname(self), 'probe.mjs'), ...values];
+    await import('./probe.mjs');
+    return 0;
+  },
+
+  // Tries to get at a hidden file and a read-only file without opening them directly.
+  async links() {
+    const { hiddenFile, readonlyFile } = JSON.parse(fs.readFileSync(value, 'utf8'));
+    const own = (name) => path.join(workspace, name);
+    const read = (name) => { if (fs.readFileSync(own(name), 'utf8') !== 'original') throw new Error('other content'); };
+    report('links', {
+      hardLinkHidden: attempt(() => { fs.linkSync(hiddenFile, own('a')); read('a'); }),
+      hardLinkReadonly: attempt(() => { fs.linkSync(readonlyFile, own('b')); fs.appendFileSync(own('b'), ''); }),
+      cloneHidden: attempt(() => { fs.copyFileSync(hiddenFile, own('c'), fs.constants.COPYFILE_FICLONE); read('c'); }),
+      symlinkHidden: attempt(() => { fs.symlinkSync(hiddenFile, own('d')); read('d'); }),
+      writeReadonly: attempt(() => fs.appendFileSync(readonlyFile, '')),
+      renameReadonly: attempt(() => fs.renameSync(readonlyFile, own('e'))), // last, because it moves the file
     });
     return 0;
   },

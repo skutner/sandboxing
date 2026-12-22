@@ -1,0 +1,129 @@
+{
+  "darwin": {},
+  "linux": {
+    "test/unit/copy-in.test.mjs": [
+      "a folder link in the middle of a path is refused even when the file is the same one",
+      "names that differ only by case are refused when the copy cannot hold both",
+      "does not cross to another disk"
+    ],
+    "test/unit/keep.test.mjs": [
+      "names that differ only by case collide only on a disk that ignores case",
+      "a full disk stops Keep cleanly, and it can be finished later",
+      "works on a disk without hard links"
+    ],
+    "test/unit/state-root.test.mjs": [
+      "deletes files with macOS flags and access rules"
+    ],
+    "test/sandbox/macos-files.test.mjs": [
+      "the macOS profile"
+    ],
+    "test/sandbox/macos-tools.test.mjs": [
+      "tools under the macOS profile"
+    ],
+    "test/sandbox/seatbelt-drift.test.mjs": [
+      "the installed MXC still generates the reviewed profile, network off",
+      "the installed MXC still generates the reviewed profile, network on",
+      "the library that the app loads has the reviewed version, and so does its package"
+    ]
+  },
+  "win32": {
+    "test/unit/copy-in.test.mjs": [
+      "copies files, folders and the program bit, and keeps every original as a blob",
+      "hard links become separate files",
+      "recreates only links that cannot lead out, also through a second link",
+      "lists pipes and sockets, and never waits on them",
+      "refuses a file that is swapped between looking and opening",
+      "a folder link in the middle of a path is refused even when the file is the same one",
+      "holds back Git data and secrets, and stores none of their contents",
+      "stops at each cap, and accepts a project exactly at the cap",
+      "accepts 200 levels and refuses 201",
+      "a file that cannot be read is listed and is not part of the baseline",
+      "refuses disks, home, folders above home, and anything overlapping the state root",
+      "names that differ only by case are refused when the copy cannot hold both",
+      "names that differ only by case are both copied when the disk can hold both",
+      "does not cross to another disk",
+      "stops when asked",
+      "a GitHub baseline stores every file, also risky and secret-looking ones"
+    ],
+    "test/unit/disk.test.mjs": [
+      "counts growth only, and reports going over once",
+      "the first count is done before `ready`, so early growth is seen",
+      "stops at too many entries and at too little free space",
+      "does not count what a link leads to",
+      "is silent after stop, also in the middle of a count"
+    ],
+    "test/unit/keep.test.mjs": [
+      "writes the chosen changes and only those, and backs up the originals",
+      "keeps the program bit, and a change of only that bit",
+      "a wrong seal or a bad choice writes nothing",
+      "one conflict stops everything",
+      "a file that was held back or skipped is never overwritten",
+      "a conflict that is solved can be tried again",
+      "a file can become a folder; the other way round is a conflict",
+      "a folder that cannot be changed is a conflict",
+      "a missing or damaged stored copy is noticed",
+      "a crash after each step can be finished",
+      "finishing leaves alone what the user changed since the crash",
+      "a file that changes while Keep is writing is left alone",
+      "replaying a finished Keep changes nothing",
+      "a GitHub project goes into a new or an empty folder only",
+      "names that differ only by case collide only on a disk that ignores case",
+      "a full disk stops Keep cleanly, and it can be finished later",
+      "works on a disk without hard links"
+    ],
+    "test/unit/macos.test.mjs": [
+      "only processes that carry the marker are selected",
+      "this process and launchd are never selected, whatever they answer",
+      "a look counts only when nothing could have been missed",
+      "a known outsider is asked again at least every second, because process IDs are reused",
+      "stopping: everything is frozen before anything is killed",
+      "stopping is not confirmed when a process stays, or when the answers fail",
+      "after a lost runner, a process that shows up late is still found",
+      "one look is never enough"
+    ],
+    "test/unit/policy.test.mjs": [
+      "a socket in a folder is found, also deep inside"
+    ],
+    "test/unit/seal.test.mjs": [
+      "lists what changed, and a diff shows both sides",
+      "a GitHub project lists every file; an unchanged one can be kept",
+      "a process that keeps writing to an open file changes nothing that was reviewed",
+      "works from the blobs alone once the seal exists",
+      "can be repeated after a crash at any moment",
+      "resumes from each state that a crash can leave",
+      "refuses folders that were replaced, and reads nothing through them",
+      "a new device number after a restart does not lose the run",
+      "what cannot be read is listed, never called deleted",
+      "links are listed, never followed and never keepable",
+      "over a cap only Discard is left",
+      "a path too long for the system is listed",
+      "the id covers everything that is reviewed"
+    ],
+    "test/unit/state-root.test.mjs": [
+      "is created private, and opens again",
+      "is refused when others can open it or it is not a real folder",
+      "a run gets private, empty folders, and an id is never used twice",
+      "a locked box cannot have its folders replaced",
+      "a replaced folder is noticed",
+      "deletes exactly that run, and can be repeated",
+      "refuses everything that is not a run inside a state root",
+      "deletes folders without permissions and paths too long for Node",
+      "deletes files with macOS flags and access rules",
+      "are copied once, and replaced when anything differs"
+    ],
+    "test/sandbox/limits.test.mjs": [
+      "a very long command works"
+    ],
+    "test/sandbox/macos-files.test.mjs": [
+      "the macOS profile"
+    ],
+    "test/sandbox/macos-tools.test.mjs": [
+      "tools under the macOS profile"
+    ],
+    "test/sandbox/seatbelt-drift.test.mjs": [
+      "the installed MXC still generates the reviewed profile, network off",
+      "the installed MXC still generates the reviewed profile, network on",
+      "the library that the app loads has the reviewed version, and so does its package"
+    ]
+  }
+}
