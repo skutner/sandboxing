@@ -148,7 +148,9 @@
       "deletes files with macOS flags and access rules",
       "are copied once, and replaced when anything differs",
       "`box` gets a new name first, and run.json goes last",
-      "never deletes through a folder that is swapped at the worst moment"
+      "never deletes through a folder that is swapped at the worst moment",
+      "counts what another process deleted in the meantime as done",
+      "stops at a disk that is mounted inside a run"
     ],
     "test/sandbox/limits.test.mjs": [
       "a very long command works"
