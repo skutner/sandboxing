@@ -6,6 +6,7 @@
 // Results go to files in the workspace, because a killed process loses its output.
 
 import { spawn } from 'node:child_process';
+import dns from 'node:dns/promises';
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
@@ -15,8 +16,9 @@ const [mode, workspace, value] = process.argv.slice(2);
 const self = fileURLToPath(import.meta.url);
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+// Appends, because a process killed while rewriting a file would leave it empty.
 function report(name, data) {
-  fs.writeFileSync(path.join(workspace, `${name}.json`), JSON.stringify(data));
+  fs.appendFileSync(path.join(workspace, `${name}.jsonl`), `${JSON.stringify(data)}\n`);
 }
 
 function start(args, options = {}) {
@@ -161,28 +163,10 @@ const modes = {
       listHome: listing(path.dirname(targets.homeMarker), path.basename(targets.homeMarker)),
       writeOutside: attempt(() => fs.writeFileSync(targets.outsideFile, 'escaped')),
       internet: await connect('1.1.1.1', 443),
+      names: await dns.lookup('example.com').then(() => 'resolved', (error) => error.code),
       localhost: await connect('127.0.0.1', targets.port),
       localNetwork: targets.lanAddress ? await connect(targets.lanAddress, targets.port) : 'no address',
       secretInEnvironment: process.env.SANDBOX_CHECK_SECRET ? 'visible' : 'absent',
-    });
-    return 0;
-  },
-
-  // Windows: what the sandbox can list, and whether ordinary file commands work.
-  async look() {
-    const { homeMarker } = JSON.parse(fs.readFileSync(path.join(workspace, 'targets.json'), 'utf8'));
-    const home = path.dirname(homeMarker);
-    const file = path.join(workspace, 'delete-me.txt');
-    fs.writeFileSync(file, 'x');
-    await finished(spawn('cmd.exe', ['/d', '/c', 'del', file], { stdio: 'ignore' }));
-    const deleted = !fs.existsSync(file);
-    report('look', {
-      home: listing(home, path.basename(homeMarker)),
-      users: attempt(() => fs.readdirSync(path.dirname(home))),
-      driveRoot: attempt(() => fs.readdirSync(path.parse(home).root)),
-      programFiles: attempt(() => fs.readdirSync(process.env.ProgramFiles ?? 'C:\\Program Files')),
-      readHome: attempt(() => fs.readFileSync(homeMarker)),
-      cmdDelete: deleted ? 'works' : 'denied',
     });
     return 0;
   },

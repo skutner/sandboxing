@@ -8,6 +8,7 @@
 // macOS:   a watcher thread stops the run when it goes over.
 
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { spawn } from '@microsoft/mxc-sdk/v1';
 
@@ -32,14 +33,24 @@ async function collect(stream) {
 // Where each OS needs its own settings to start ordinary tools.
 const containment = {
   darwin: () => ({ type: 'seatbelt', config: { extraMachLookups: [job.marker] } }),
-  // Node resolves every parent of a script file, up to the drive root.
-  win32: () => ({ type: 'processcontainer', config: { filesystem: { enumeratePaths: job.enumeratePaths ?? [path.parse(job.workspace).root] } } }),
+  // Node resolves every parent of a script file, up to the drive root. That also exposes
+  // file names everywhere below it, so the home folder is denied as a whole.
+  win32: () => ({ type: 'processcontainer', config: { filesystem: { enumeratePaths: [path.parse(job.workspace).root] } } }),
   linux: () => ({ type: 'bubblewrap' }),
 };
 // Windows programs that load USER32, Node included, cannot start with the UI turned off.
 const ui = process.platform === 'win32'
   ? { disable: false, clipboard: 'none', allowInputInjection: false }
   : { disable: true };
+
+// With the network on, a sandbox on Linux could reach this computer and its neighbours
+// through their local addresses. 10.0.2.3 is the sandbox's own name server.
+const privateNetworks = [
+  { cidr: '10.0.0.0/8', except: ['10.0.2.3/32'] },
+  ...['100.64.0.0/10', '127.0.0.0/8', '169.254.0.0/16', '172.16.0.0/12', '192.168.0.0/16'].map((cidr) => ({ cidr })),
+];
+const egress = { default: job.network ? 'allow' : 'deny' };
+if (job.network && process.platform === 'linux') egress.deny = [{ to: privateNetworks }];
 
 let windowsJob;
 let watcher;
@@ -57,8 +68,8 @@ try {
   const child = await spawn({
     command: job.command,
     workingDirectory: job.workspace,
-    filesystem: { readwritePaths: [job.workspace], readonlyPaths: job.readonlyPaths, deniedPaths: job.deniedPaths },
-    network: { egress: { default: job.network ? 'allow' : 'deny' }, ingress: { default: 'deny', hostLoopback: 'deny' } },
+    filesystem: { readwritePaths: [job.workspace], readonlyPaths: job.readonlyPaths, deniedPaths: process.platform === 'win32' ? [os.homedir()] : [] },
+    network: { egress, ingress: { default: 'deny', hostLoopback: 'deny' } },
     ui,
     environment: job.environment,
     inheritDefaultEnvironment: true,

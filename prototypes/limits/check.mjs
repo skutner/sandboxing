@@ -15,7 +15,9 @@ import { getPlatformSupport } from '@microsoft/mxc-sdk/v1';
 const here = path.dirname(fileURLToPath(import.meta.url));
 const workload = path.join(here, 'workload.mjs');
 const runner = path.join(here, 'runner.mjs');
-const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'sandbox-check-')));
+// On Windows the home folder is denied as a whole, so the workspace has to live elsewhere.
+const tempRoot = process.platform === 'win32' ? path.parse(os.homedir()).root : os.tmpdir();
+const base = fs.realpathSync(fs.mkdtempSync(path.join(tempRoot, 'sandbox-check-')));
 const homeMarker = path.join(os.homedir(), `.sandbox-check-${randomUUID()}`);
 const outsideFile = path.join(base, 'outside.txt');
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -30,27 +32,29 @@ function record(name, passed, detail) {
 }
 
 function readReport(workspace, name) {
+  let text;
   try {
-    return JSON.parse(fs.readFileSync(path.join(workspace, `${name}.json`), 'utf8'));
+    text = fs.readFileSync(path.join(workspace, `${name}.jsonl`), 'utf8');
   } catch {
     return undefined;
   }
+  // The part after the last line break is empty, or a line that was cut off by a kill.
+  const lastLine = text.split('\n').slice(0, -1).at(-1);
+  return lastLine && JSON.parse(lastLine);
 }
 
-function prepare(mode, value, { limits, timeoutMs = 30000, targets, network = false, command: rawCommand, nodeFlags = [], parent = base, enumeratePaths, deniedPaths } = {}) {
+function prepare(mode, value, { limits, timeoutMs = 30000, targets, network = false, command: rawCommand } = {}) {
   const id = randomUUID();
-  const workspace = path.join(parent, id);
-  fs.mkdirSync(workspace, { recursive: true });
+  const workspace = path.join(base, id);
+  fs.mkdirSync(workspace);
   if (targets) fs.writeFileSync(path.join(workspace, 'targets.json'), JSON.stringify(targets));
   const quote = (text) => `"${text}"`;
   const job = {
     marker: `dev.sandboxing.run.${id}`,
-    command: rawCommand ?? [node, ...nodeFlags, workload, mode, workspace, String(value ?? '')].map(quote).join(' '),
+    command: rawCommand ?? [node, workload, mode, workspace, String(value ?? '')].map(quote).join(' '),
     workspace,
     readonlyPaths: [...toolPaths, here],
     network,
-    enumeratePaths,
-    deniedPaths,
     limits,
     skipLimits: !limits,
     timeoutMs,
@@ -133,8 +137,8 @@ async function checkIsolation() {
 
   const net2 = online.report('escape');
   record('Network on: the internet works, this computer stays blocked',
-    Boolean(net2 && net2.internet === 'connected' && net2.localhost !== 'connected' && !open.has(net2.readHome)),
-    net2 ? `internet: ${net2.internet}, localhost: ${net2.localhost}, local network address: ${net2.localNetwork}, home: ${net2.readHome}` : brief(online.outcome));
+    Boolean(net2 && net2.internet === 'connected' && net2.names === 'resolved' && !['localhost', 'localNetwork', 'readHome'].some((key) => open.has(net2[key]))),
+    net2 ? `internet: ${net2.internet}, names: ${net2.names}, localhost: ${net2.localhost}, local network address: ${net2.localNetwork}, home: ${net2.readHome}` : brief(online.outcome));
 }
 
 const MEMORY_LIMIT = 512;
@@ -212,30 +216,6 @@ async function checkWindowsStart() {
   }
 }
 
-// Windows only: Node needs to look up every parent folder of a script. Compares ways
-// to allow that, by how much of the disk the sandbox can then list.
-async function checkWindowsListing() {
-  const outsideHome = fs.mkdtempSync(path.join(path.parse(os.homedir()).root, 'sandbox-check-'));
-  const targets = { homeMarker };
-  const flags = ['--preserve-symlinks', '--preserve-symlinks-main'];
-  const ways = {
-    'list drive root': {},
-    'list nothing, Node keeps links': { enumeratePaths: [], nodeFlags: flags },
-    'list drive root, deny home': { parent: outsideHome, deniedPaths: [os.homedir()] },
-    'list nothing, deny home': { parent: outsideHome, enumeratePaths: [], nodeFlags: flags, deniedPaths: [os.homedir()] },
-  };
-  fs.writeFileSync(homeMarker, 'private');
-  try {
-    for (const [name, options] of Object.entries(ways)) {
-      const { report, outcome } = await run('look', '', { targets, ...options });
-      const got = report('look');
-      record(`Windows listing: ${name}`, Boolean(got && got.home !== 'succeeded' && got.readHome !== 'succeeded'), got ? JSON.stringify(got) : brief(outcome));
-    }
-  } finally {
-    fs.rmSync(outsideHome, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
-  }
-}
-
 async function checkLoosening() {
   if (process.platform !== 'linux') return;
   const group = fs.readFileSync('/proc/self/cgroup', 'utf8').trim().split('::')[1];
@@ -246,14 +226,26 @@ async function checkLoosening() {
     got ? JSON.stringify(got) : brief(limited.outcome));
 }
 
+const checks = {
+  start: checkWindowsStart,
+  isolation: checkIsolation,
+  processes: checkProcesses,
+  cleanup: checkCleanup,
+  loosening: checkLoosening,
+  memory: checkMemory,
+  cpu: checkCpu,
+};
+
 console.log(`${os.type()} ${os.release()} ${os.arch()}, Node ${process.version}, ${os.cpus().length} cores`);
 if (process.platform === 'linux') {
   const version = spawnSync('bwrap', ['--version'], { encoding: 'utf8' }).stdout?.trim();
   console.log(`${version || 'bwrap not found'}; ${execFileSync('systemctl', ['--version'], { encoding: 'utf8' }).split('\n')[0]}`);
 }
 if (process.platform === 'win32') {
-  const groups = spawnSync('whoami.exe', ['/groups'], { encoding: 'utf8' }).stdout ?? '';
-  console.log(`Integrity level: ${groups.match(/Mandatory Label\\(\w+)/)?.[1] ?? 'unknown'} (High means administrator rights)`);
+  const groups = spawnSync('whoami.exe', ['/groups', '/fo', 'csv'], { encoding: 'utf8' }).stdout ?? '';
+  const administrators = groups.split('\n').find((line) => line.includes('S-1-5-32-544'));
+  console.log(`Administrators group: ${administrators?.trim().split('","').at(-1).replace('"', '') ?? 'not a member'}`);
+  console.log(`Integrity level: ${groups.match(/Mandatory Label\\(\w+)/)?.[1] ?? 'unknown'}`);
 }
 const support = getPlatformSupport();
 console.log(`MXC support: ${JSON.stringify(support)}\n`);
@@ -262,13 +254,12 @@ try {
   if (!support.isSupported) {
     record('MXC can run here', false, support.reason);
   } else {
-    if (process.platform === 'win32') {
-      await checkWindowsStart();
-      await checkWindowsListing();
-    }
-    await Promise.all([checkIsolation(), checkProcesses(), checkCleanup(), checkLoosening()]);
-    await checkMemory();
-    await checkCpu(); // alone, because other work would distort the measurement
+    const only = process.argv[2]; // for example: npm run check:limits -- memory
+    const wanted = (...names) => names.filter((name) => !only || name === only).map((name) => checks[name]());
+    if (process.platform === 'win32') await Promise.all(wanted('start'));
+    await Promise.all(wanted('isolation', 'processes', 'cleanup', 'loosening'));
+    await Promise.all(wanted('memory'));
+    await Promise.all(wanted('cpu')); // alone, because other work would distort the measurement
   }
 } finally {
   fs.rmSync(homeMarker, { force: true });

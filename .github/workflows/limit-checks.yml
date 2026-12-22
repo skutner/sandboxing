@@ -70,7 +70,14 @@ jobs:
           }
           PROFILE
           sudo apparmor_parser -r /etc/apparmor.d/sandboxing-runner
-          ls /etc/apparmor.d | grep -i -E 'unshare|slirp|bwrap' || true
+          dpkg -s apparmor | grep '^Version'
+          run() { echo "--- $*"; "$@" || echo "exit $?"; }
+          run aa-exec -p sandboxing-runner -- cat /proc/self/attr/current
+          run aa-exec -p sandboxing-runner -- unshare --user --net true
+          run aa-exec -p sandboxing-runner -- unshare --user --map-current-user --net true
+          run aa-exec -p sandboxing-runner -- sh -c 'unshare --user --map-current-user --keep-caps --net cat /proc/self/attr/current'
+          grep -l -r unshare /etc/apparmor.d 2>/dev/null || true
+          sudo dmesg | grep -i 'apparmor="DENIED"' | tail -8 || true
       - name: Repeat the checks with that profile
         if: always()
         env:
