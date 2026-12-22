@@ -112,6 +112,7 @@ export function judge(findings) {
 
   if (findings.isRoot) refuse('root', 'This app is running as root, so the sandbox would protect very little.', 'Start it as an ordinary user.');
   if (!findings.stateRootPrivate) refuse('state-root', "Other users can open this app's folder.", 'Make sure that only you can open it, then start again.');
+  if (findings.pathTooLong) refuse('path', 'The path of your home folder is too long, so the app cannot test the sandbox completely.', 'Start the app with HOME set to a folder of yours with a shorter path, at most 80 characters.');
   if (findings.setuidBubblewrap) refuse('setuid', 'bubblewrap is installed with root rights, which is not safe to use here.', 'Reinstall the bubblewrap package of your system.');
   if (!findings.tools?.folders) refuse('node', findings.tools?.problem ?? 'Node could not be found.');
   if (!engine.supported) {
@@ -215,7 +216,9 @@ function systemName() {
 
 const HOME_FILE = /^\.sandboxing-self-test-[0-9a-f-]{36}$/;
 const recordFile = (root) => path.join(root, 'self-test.json');
-const socketFile = (root) => path.join(root, 'test.sock'); // short: macOS allows 103 characters for the path
+const socketFile = (root) => path.join(root, 'test.sock');
+/** The system allows a socket only a short path. Without that socket the self-test is not complete. */
+export const pathTooLong = (root, platform = process.platform) => platform !== 'win32' && Buffer.byteLength(socketFile(root)) > (platform === 'darwin' ? 103 : 107);
 
 /**
  * Cleans up after a self-test that was interrupted. The app calls it before it looks for
@@ -285,6 +288,7 @@ export async function findOut({ root, version }) {
     system: systemName(),
     isRoot: process.getuid?.() === 0,
     stateRootPrivate: platform === 'win32' || isPrivate(root), // on Windows openStateRoot checks it
+    pathTooLong: pathTooLong(root),
     network: networkSetup(),
     engine: await describeEngine(),
   };
@@ -300,7 +304,7 @@ export async function findOut({ root, version }) {
     findings.setuidBubblewrap = ['/usr/bin/bwrap', '/bin/bwrap', '/usr/local/bin/bwrap'].some((file) => (fs.statSync(file, { throwIfNoEntry: false })?.mode & 0o6000) !== 0);
     findings.namespacesRestricted = namespacesRestricted();
   }
-  const stopHere = findings.isRoot || !findings.stateRootPrivate || findings.setuidBubblewrap || !findings.tools.folders
+  const stopHere = findings.isRoot || !findings.stateRootPrivate || findings.pathTooLong || findings.setuidBubblewrap || !findings.tools.folders
     || !findings.engine.supported || (platform === 'linux' && !findings.controllers);
   if (stopHere) return findings;
   if (!(await recoverSelfTest(root))) return { ...findings, offline: { error: 'an earlier test is still running.', confirmed: false } };

@@ -31,6 +31,11 @@ function write(root, files) {
   }
 }
 
+// What a new file, program and folder get from the account that runs the tests. Ubuntu's desktop
+// accounts use 002 and most others 022, and Keep has to respect both.
+const fresh = (mode) => (mode & ~process.umask()).toString(8);
+const [FILE, PROGRAM, NEW_FOLDER] = [fresh(0o666), fresh(0o777), `folder ${fresh(0o777)}`];
+
 /** Everything in a folder, with contents, link targets and permissions. */
 function tree(root, at = '') {
   const result = {};
@@ -132,7 +137,7 @@ describe('keep', { concurrency: true }, () => {
     const numbers = ['a.txt', 'b.txt', 'new/deep/d.txt'].map(run.number);
     assert.deepEqual(await run.keep({ numbers }), { written: ['a.txt', 'b.txt', 'new/deep/d.txt'], conflicts: [] });
     const { 'b.txt': _, ...rest } = before;
-    assert.deepEqual(tree(run.project), { ...rest, 'a.txt': '664 A', new: 'folder 755', 'new/deep': 'folder 755', 'new/deep/d.txt': '644 D' });
+    assert.deepEqual(tree(run.project), { ...rest, 'a.txt': '664 A', new: NEW_FOLDER, 'new/deep': NEW_FOLDER, 'new/deep/d.txt': `${FILE} D` });
     assert.equal(fs.readFileSync(path.join(run.paths.backup, String(run.number('a.txt')), 'a.txt'), 'utf8'), 'a');
     assert.equal(fs.readFileSync(path.join(run.paths.backup, String(run.number('b.txt')), 'b.txt'), 'utf8'), 'b');
   });
@@ -144,7 +149,7 @@ describe('keep', { concurrency: true }, () => {
       work: (work) => { fs.chmodSync(path.join(work, 'on.sh'), 0o6755); fs.chmodSync(path.join(work, 'off.sh'), 0o600); fs.chmodSync(path.join(work, 'new.sh'), 0o4777); },
     });
     assert.deepEqual((await run.keep()).conflicts, []);
-    assert.deepEqual(tree(run.project), { 'new.sh': '755 z', 'off.sh': '644 y', 'on.sh': '750 x' });
+    assert.deepEqual(tree(run.project), { 'new.sh': `${PROGRAM} z`, 'off.sh': '644 y', 'on.sh': '750 x' });
   });
 
   test('a wrong seal or a bad choice writes nothing', posix, async (t) => {
@@ -214,7 +219,7 @@ describe('keep', { concurrency: true }, () => {
     const forward = await setUp(t, { files: { x: 'file' }, changes: { x: null, 'x/y': 'inside' } });
     assert.deepEqual(await forward.keep({ numbers: [forward.number('x/y')] }), { written: [], conflicts: [{ path: 'x/y', reason: '"x" is not a real folder in your project.' }] });
     assert.deepEqual((await forward.keep()).conflicts, []);
-    assert.deepEqual(tree(forward.project), { x: 'folder 755', 'x/y': '644 inside' });
+    assert.deepEqual(tree(forward.project), { x: NEW_FOLDER, 'x/y': `${FILE} inside` });
     const back = await setUp(t, { files: { 'x/y': 'inside' }, changes: { x: null }, work: (work) => write(work, { x: 'file' }) });
     await expectNothingWritten(back, {}, ['x']);
   });
@@ -234,7 +239,7 @@ describe('keep', { concurrency: true }, () => {
     fs.writeFileSync(path.join(run.paths.blobs, hash), 'E'); // same size, so only the hash tells
     const result = await run.keep({ numbers: [run.number('a.txt')] });
     assert.deepEqual([result.written, result.conflicts.length], [[], 1]);
-    assert.equal(tree(run.project)['a.txt'], '644 a');
+    assert.equal(tree(run.project)['a.txt'], `${FILE} a`);
     assert.deepEqual(fs.readdirSync(run.project).sort(), ['a.txt', 'b.txt', 'dir', 'untouched']);
   });
 
@@ -278,8 +283,8 @@ describe('keep', { concurrency: true }, () => {
     const result = await finishKeep({ paths: run.paths });
     assert.deepEqual(result.written, ['b.txt', 'dir/c.txt']);
     assert.deepEqual(result.conflicts.map((conflict) => conflict.path), ['a.txt', 'new/deep/d.txt']);
-    assert.equal(tree(run.project)['a.txt'], '644 mine');
-    assert.equal(tree(run.project)['new/deep/d.txt'], '644 mine too');
+    assert.equal(tree(run.project)['a.txt'], `${FILE} mine`);
+    assert.equal(tree(run.project)['new/deep/d.txt'], `${FILE} mine too`);
   });
 
   test('a file that changes while Keep is writing is left alone', posix, async (t) => {
@@ -314,7 +319,7 @@ describe('keep', { concurrency: true }, () => {
       assert.deepEqual(fs.readdirSync(run.project).sort(), ['a.txt', 'b.txt', 'dir', 'untouched'], 'no temporary file is left');
       assert.equal(fs.existsSync(run.paths.journal), false, when);
       assert.deepEqual(await run.keep({ numbers: [run.number('b.txt')] }), { written: ['b.txt'], conflicts: [] });
-      assert.equal(tree(run.project)['a.txt'], '644 mine');
+      assert.equal(tree(run.project)['a.txt'], `${FILE} mine`);
     }
   });
 
@@ -328,7 +333,7 @@ describe('keep', { concurrency: true }, () => {
     assert.deepEqual([fs.existsSync(run.paths.journal), fs.readdirSync(run.paths.backup)], [true, []], 'the journal goes last');
     assert.deepEqual((await finishKeep({ paths: run.paths })).conflicts.map((conflict) => conflict.path), ['a.txt']);
     assert.deepEqual([fs.existsSync(run.paths.journal), fs.readdirSync(run.paths.backup)], [false, []]);
-    assert.equal(tree(run.project)['a.txt'], '644 mine');
+    assert.equal(tree(run.project)['a.txt'], `${FILE} mine`);
     // Without the folder there is nothing to delete, and Finish still ends.
     await interrupt(run, 'journal', ['b.txt']);
     write(run.project, { 'b.txt': 'mine' });
@@ -463,7 +468,7 @@ describe('keep', { concurrency: true }, () => {
     const make = () => setUp(t, { github: true, files: { a: '1', 'b/c': '2', '.env': 'x' }, changes: { a: '3' } });
     const fresh = await make();
     assert.deepEqual(await fresh.keep(), { written: ['.env', 'a', 'b/c'], conflicts: [] });
-    assert.deepEqual(tree(path.join(fresh.base, 'kept')), { '.env': '644 x', a: '644 3', b: 'folder 755', 'b/c': '644 2' });
+    assert.deepEqual(tree(path.join(fresh.base, 'kept')), { '.env': `${FILE} x`, a: `${FILE} 3`, b: NEW_FOLDER, 'b/c': `${FILE} 2` });
     const empty = await make();
     fs.mkdirSync(path.join(empty.base, 'kept'));
     assert.equal((await empty.keep()).written.length, 3);

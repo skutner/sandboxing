@@ -211,6 +211,9 @@
     ],
     "test/sandbox/hostile.test.mjs": [
       "a pipe is listed, and nothing waits on it"
+    ],
+    "test/unit/capabilities.test.mjs": [
+      "the path of the home folder is too long before a socket no longer fits in it"
     ]
   }
 }

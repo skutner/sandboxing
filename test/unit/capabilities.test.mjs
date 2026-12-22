@@ -2,8 +2,11 @@
 // made-up findings. Each test starts from a computer where everything works.
 
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import net from 'node:net';
+import path from 'node:path';
 import { test } from 'node:test';
-import { applicableLimits, judge } from '../../src/capabilities.mjs';
+import { applicableLimits, judge, pathTooLong } from '../../src/capabilities.mjs';
 import { CONTROLS, DEFAULT_LIMITS, LABELS } from '../../src/contracts.mjs';
 import { judgeLauncher, networkSetup } from '../../src/limits/linux.mjs';
 
@@ -122,6 +125,7 @@ const refusing = {
   'names can be looked up with the network off': [(f) => { f.offline.report.names = 'open'; }, /look up names/],
   'the app runs as root': [(f) => { f.isRoot = true; }, /root/],
   'the state root is not private': [(f) => { f.stateRootPrivate = false; }, /Other users/],
+  'the home folder has a path that is too long': [(f) => { f.pathTooLong = true; }, /path of your home folder is too long/],
   'Node is in a place that cannot be used': [(f) => { f.tools = { problem: 'Install Node for all users.' }; }, /for all users/],
   'a program did not come under the limits': [(f) => { f.offline.underLimits = false; }, /did not come under the limits/],
   'the end could not be confirmed': [(f) => { f.offline.confirmed = false; }, /could not confirm/],
@@ -289,4 +293,20 @@ test('Ubuntu: when bubblewrap itself cannot start, its own step is shown', () =>
   assert.equal(canRun, false);
   assert.match(steps[0].commands.join('\n'), /bwrap\.apparmor/);
   assert.deepEqual(judge(good('linux')).setup, []);
+});
+
+test('the path of the home folder is too long before a socket no longer fits in it', { skip: process.platform === 'win32' && 'Windows has no such limit here' }, async (t) => {
+  // The advice says 80 characters. The limit is a few characters higher, and differs a little between versions of Node.
+  assert.equal(pathTooLong(path.join('/', 'h'.repeat(79), '.sandboxing')), false);
+  const base = fs.mkdtempSync('/tmp/sbx-');
+  t.after(() => fs.rmSync(base, { recursive: true }));
+  for (const length of [70, 80, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 110]) {
+    const root = path.join(base, 'x'.repeat(length - base.length - 1));
+    fs.mkdirSync(root);
+    const server = net.createServer();
+    const fits = await new Promise((resolve) => { server.once('error', () => resolve(false)).listen(path.join(root, 'test.sock'), () => resolve(true)); });
+    server.close();
+    if (!pathTooLong(root)) assert.equal(fits, true, `${length} characters`);
+    if (length === 110) assert.deepEqual([pathTooLong(root), fits], [true, false]);
+  }
 });

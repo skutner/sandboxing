@@ -23,6 +23,9 @@ export const big = Object.freeze({ bigint: true });
 export const sameFile = (a, b) => a.dev === b.dev && a.ino === b.ino;
 export const byPath = (a, b) => Buffer.compare(Buffer.from(a.path), Buffer.from(b.path));
 
+/** What Windows says when something else has the file or folder open. */
+const HELD = new Set(['EPERM', 'EACCES', 'EBUSY']);
+
 /**
  * Renames a folder of a run. Windows can hold a folder for a moment after the last program in it
  * ended, and says that it is not permitted. Waits up to ten seconds for that.
@@ -33,7 +36,7 @@ export async function renameFolder(from, to, { rename = fs.rename, patient = pro
       await rename(from, to);
       return;
     } catch (error) {
-      if (tries <= 1 || !['EPERM', 'EACCES', 'EBUSY'].includes(error.code)) throw error;
+      if (tries <= 1 || !HELD.has(error.code)) throw error;
       await sleep(100);
     }
   }
@@ -70,7 +73,7 @@ export async function contains(folder, other) {
 export function explain(error) {
   if (error.syscall === undefined) return error;
   const full = error.code === 'ENOSPC' || error.code === 'EDQUOT';
-  const message = full ? 'The disk is full. Free some space, then try again.' : `Your computer reported a file error (${error.code}).`;
+  const message = full ? 'The disk is full. Free some space, then try again.' : `Your computer reported a file error (${error.code}, ${error.syscall}).`;
   return new AppError('failed', message, { cause: error });
 }
 
@@ -263,6 +266,25 @@ function tooLarge(what) {
 }
 
 /**
+ * Gives stored content its final name. Files with the same content can arrive at the same moment.
+ * Windows then refuses all but the first, and the content that is there already serves them all.
+ */
+export async function placeBlob(partial, blob, size, { rename = fs.rename, patient = process.platform === 'win32' } = {}) {
+  for (let tries = patient ? 100 : 1; ; tries -= 1) {
+    try {
+      // A blob cut short by a power failure has the wrong size and is replaced.
+      const stored = await lstatOrNull(blob);
+      if (stored?.isFile() && stored.size === BigInt(size)) await fs.unlink(partial);
+      else await rename(partial, blob);
+      return;
+    } catch (error) {
+      if (tries <= 1 || !HELD.has(error.code)) throw error;
+      await sleep(100);
+    }
+  }
+}
+
+/**
  * Reads a file once. The bytes that are hashed are the bytes that are stored, so the blob is
  * right even when something keeps writing to the file.
  * @param {{ full: string, stat: import('node:fs').BigIntStats, paths: object, budget: object,
@@ -303,11 +325,7 @@ export async function storeFile({ full, stat, paths, budget, signal, holdBack })
     target ??= await fs.open(partial, 'wx', 0o600);
     await target.close();
     const name = hash.digest('hex');
-    const blob = blobPath(paths, name);
-    // A blob cut short by a power failure has the wrong size and is replaced.
-    const stored = await lstatOrNull(blob);
-    if (stored?.isFile() && stored.size === BigInt(size)) await fs.unlink(partial);
-    else await fs.rename(partial, blob);
+    await placeBlob(partial, blobPath(paths, name), size);
     target = undefined;
     return { hash: name, size, executable: !windows && (opened.mode & 0o111n) !== 0n, program, text: text && isText(() => decoder.decode()) };
   } finally {

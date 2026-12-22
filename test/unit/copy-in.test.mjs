@@ -16,7 +16,7 @@ process.env.USERPROFILE = HOME;
 process.on('exit', () => fs.rmSync(HOME, { recursive: true, force: true }));
 
 const { copyIn, holdsPrivateKey, holdsYarnToken, isContainedLink, isHeldBackName, readBaseline } = await import('../../src/workspace/copy-in.mjs');
-const { Unreadable, decodeName, storeFile } = await import('../../src/workspace/files.mjs');
+const { Unreadable, decodeName, placeBlob, storeFile } = await import('../../src/workspace/files.mjs');
 const { createRunFolders, openStateRoot } = await import('../../src/workspace/state-root.mjs');
 
 const posix = { skip: process.platform === 'win32' && 'needs POSIX files', timeout: 60000 };
@@ -380,4 +380,35 @@ describe('copy-in, when something changes in between', () => {
     assert.deepEqual(names(baseline.files), ['b']);
     assert.deepEqual(names(skipped), ['dir']); // and not the names of the files behind the link
   });
+});
+
+test('files with the same content are stored once, however many arrive together', async (t) => {
+  const { paths, copy } = await setUp(t, Object.fromEntries(Array.from({ length: 400 }, (_, i) => [`f${i}`, i % 2 ? '' : 'same'])));
+  const { baseline } = await copy();
+  assert.equal(baseline.files.length, 400);
+  assert.deepEqual(names(everyBlob(paths).map(({ name }) => ({ path: name }))).sort(), [sha(''), sha('same')].sort(), 'and nothing partial is left');
+  assert.equal(fs.readFileSync(path.join(paths.work, 'f398'), 'utf8'), 'same');
+});
+
+test('content that another file stored at the same moment is used, and other errors are not hidden', async (t) => {
+  const folder = tempFolder(t);
+  const blob = path.join(folder, 'blob');
+  const partial = (name) => { const file = path.join(folder, name); fs.writeFileSync(file, 'same'); return file; };
+  // As Windows does it: while one rename works on a name, and once the name is taken, others are refused.
+  let working = false;
+  let refused = 0;
+  const rename = async (from, to) => {
+    if (working || fs.existsSync(to)) { refused += 1; throw Object.assign(new Error('EPERM'), { code: 'EPERM' }); }
+    working = true;
+    await new Promise((resolve) => { setTimeout(resolve, 20); });
+    fs.renameSync(from, to);
+    working = false;
+  };
+  await Promise.all(['a', 'b', 'c'].map((name) => placeBlob(partial(name), blob, 4, { rename, patient: true })));
+  assert.equal(refused, 2);
+  assert.deepEqual(fs.readdirSync(folder), ['blob']);
+
+  const failing = (code) => ({ rename: async () => { throw Object.assign(new Error(code), { code }); } });
+  await assert.rejects(placeBlob(partial('d'), path.join(folder, 'other'), 4, { ...failing('ENOSPC'), patient: true }), { code: 'ENOSPC' });
+  await assert.rejects(placeBlob(partial('e'), path.join(folder, 'other'), 4, { ...failing('EPERM'), patient: false }), { code: 'EPERM' });
 });
