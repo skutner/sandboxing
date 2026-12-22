@@ -84,6 +84,7 @@ async function stop(processes, react = () => {}, options = {}) {
   return { confirmed, sent };
 }
 const dies = (pid, name, processes) => { if (name === 'SIGKILL') delete processes[pid]; };
+const freeze = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 
 test('stopping: everything is frozen before anything is killed', posix, async () => {
   const { confirmed, sent } = await stop({ ...APP, 300: MEMBER, 301: MEMBER, 302: OUTSIDER }, dies);
@@ -98,10 +99,31 @@ test('stopping is not confirmed when a process stays, or when the answers fail',
   assert.equal((await stop({})).confirmed, false);
 });
 
+test('a computer that freezes right after the kill still gets its looks', posix, async () => {
+  const freezes = (pid, name, processes) => {
+    dies(pid, name, processes);
+    if (name === 'SIGKILL') freeze(1000);
+  };
+  const { confirmed, sent } = await stop({ ...APP, 300: MEMBER }, freezes, { lookForMs: 100, limitMs: 800 });
+  assert.equal(confirmed, true);
+  assert.deepEqual(sent, ['SIGSTOP 300', 'SIGKILL 300']);
+});
+
 test('after a lost runner, a process that shows up late is still found', posix, async () => {
   const processes = { ...APP };
   setTimeout(() => { processes[300] = MEMBER; }, 150);
   const { confirmed, sent } = await stop(processes, dies, { lookForMs: 300, limitMs: 2000 });
+  assert.equal(confirmed, true);
+  assert.deepEqual(sent, ['SIGSTOP 300', 'SIGKILL 300']);
+});
+
+test('time in which the computer was frozen does not count as time without a process', posix, async () => {
+  const processes = { ...APP };
+  setTimeout(() => {
+    freeze(1000);
+    setTimeout(() => { processes[300] = MEMBER; }, 100);
+  }, 50);
+  const { confirmed, sent } = await stop(processes, dies, { lookForMs: 800, limitMs: 4000 });
   assert.equal(confirmed, true);
   assert.deepEqual(sent, ['SIGSTOP 300', 'SIGKILL 300']);
 });

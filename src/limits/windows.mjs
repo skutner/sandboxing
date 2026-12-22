@@ -4,6 +4,7 @@
 import os from 'node:os';
 import { setTimeout as sleep } from 'node:timers/promises';
 import koffi from 'koffi';
+import { startAwakeClock } from './awake.mjs';
 
 const BASIC_ACCOUNTING = 1;
 const PROCESS_LIST = 3;
@@ -160,16 +161,18 @@ export async function stopJob(name, { lookForMs, limitMs }) {
       close(job);
     }
   };
-  const began = performance.now();
+  const awake = startAwakeClock();
   let quietSince;
-  while (performance.now() - began < limitMs) {
-    if (isEmpty()) {
-      quietSince ??= performance.now();
-      if (performance.now() - quietSince >= lookForMs) return true;
+  for (;;) {
+    const empty = isEmpty();
+    const now = awake();
+    if (empty) {
+      quietSince ??= now;
+      if (now - quietSince >= lookForMs) return true;
     } else {
       quietSince = undefined;
     }
+    if (now >= limitMs) return false;
     await sleep(50);
   }
-  return false;
 }

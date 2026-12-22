@@ -6,11 +6,12 @@
 // inherits that profile and cannot drop it, so "allowed our name, denied a different one"
 // identifies the run, including orphans that ps cannot trace back.
 
-import { isMainThread, parentPort, Worker, workerData } from 'node:worker_threads';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { isMainThread, parentPort, Worker, workerData } from 'node:worker_threads';
 import { fileURLToPath } from 'node:url';
 import koffi from 'koffi';
 import { MARKER } from '../contracts.mjs';
+import { startAwakeClock } from './awake.mjs';
 
 const FILTER_GLOBAL_NAME = 2;
 const NO_REPORT = 0x40000000;
@@ -124,24 +125,25 @@ function signal(pids, name) {
  *   `lookForMs`: how long nothing may show up. After a lost runner a process can still appear.
  */
 export async function stopRun(marker, { lookForMs = 1000, limitMs = 5000, table = openProcessTable(marker), send = signal } = {}) {
-  const began = performance.now();
+  const awake = startAwakeClock();
   let quietLooks = 0;
   let quietSince;
-  while (performance.now() - began < limitMs) {
+  for (;;) {
     const { members, complete } = table.look({ everything: true });
     // Freeze all of them first, so that none can start another while the rest are ended.
     send(members, 'SIGSTOP');
     send(members, 'SIGKILL');
+    const now = awake();
     if (members.length > 0 || !complete) {
       quietLooks = 0;
     } else {
       quietLooks += 1;
-      if (quietLooks === 1) quietSince = performance.now();
-      if (quietLooks >= 2 && performance.now() - quietSince >= lookForMs) return true;
+      if (quietLooks === 1) quietSince = now;
+      if (quietLooks >= 2 && now - quietSince >= lookForMs) return true;
     }
+    if (now >= limitMs) return false;
     await sleep(quietLooks > 0 ? 50 : 10);
   }
-  return false;
 }
 
 /**

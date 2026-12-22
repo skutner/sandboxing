@@ -9,6 +9,7 @@ import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { EngineError } from '../contracts.mjs';
+import { startAwakeClock } from './awake.mjs';
 
 const GROUPS = '/sys/fs/cgroup';
 const LAUNCHER = '/usr/local/libexec/sandboxing-launch';
@@ -104,19 +105,21 @@ async function isEmpty(unit) {
 export async function stopScope(scope, { lookForMs, limitMs }) {
   if (!/^sandboxing-[0-9a-f-]{36}$/.test(scope ?? '')) return false;
   const unit = `${scope}.scope`;
-  const began = performance.now();
+  const awake = startAwakeClock();
   let quietSince;
-  while (performance.now() - began < limitMs) {
-    if (await isEmpty(unit)) {
-      quietSince ??= performance.now();
-      if (performance.now() - quietSince >= lookForMs) return true;
+  for (;;) {
+    const empty = await isEmpty(unit);
+    const now = awake();
+    if (empty) {
+      quietSince ??= now;
+      if (now - quietSince >= lookForMs) return true;
     } else {
       quietSince = undefined;
       await systemctl('kill', '--kill-whom=all', '--signal=SIGKILL', unit);
     }
+    if (now >= limitMs) return false;
     await sleep(50);
   }
-  return false;
 }
 
 // ---------------------------------------------------------------------------

@@ -50,11 +50,12 @@ test('why a run ended', () => {
     assert.equal(endingOf(message, asked), expected);
     assert.ok(ENDINGS.includes(expected));
   }
-  // The runner's own last words, as Node writes them. Its heap has a size of its own, which is not the limit of the run.
+  // The runner's own last words, as Node writes them. Both were seen on Windows under a memory limit.
   const lost = (log, asked) => endingOf(undefined, asked, { log });
   assert.equal(lost('FATAL ERROR: Zone Allocation failed - process out of memory\r\n'), 'memory');
   assert.equal(lost('FATAL ERROR: Zone Allocation failed - process out of memory\r\n', 'stopped'), 'memory');
-  assert.equal(lost('FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory'), 'runner-lost');
+  assert.equal(lost('FATAL ERROR: MarkCompactCollector: young object promotion failed Allocation failed - JavaScript heap out of memory'), 'memory');
+  assert.equal(lost('Error: something else'), 'runner-lost');
   assert.equal(endingOf(ended(), undefined, { log: 'process out of memory' }), 'exited', 'a runner that reports knows better');
 });
 

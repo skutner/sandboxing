@@ -12,6 +12,7 @@ import { CONTROLS, runPaths } from '../../src/contracts.mjs';
 import { computerFacts, grantsFor } from '../../src/engine/policy.mjs';
 import { killRun, networkSetup, newRef, startRunner } from '../../src/limits/index.mjs';
 import { openManager } from '../../src/runs/manager.mjs';
+import { renamePatiently } from '../../src/workspace/files.mjs';
 import { createRunFolders, openStateRoot } from '../../src/workspace/state-root.mjs';
 
 const windows = process.platform === 'win32';
@@ -143,11 +144,11 @@ describe('the folders of a run', { concurrency: true }, () => {
       starts.push(options);
       const runner = startRunner(options);
       if (starts.length > 1) return runner;
-      const done = runner.done.then((result) => {
+      const done = runner.done.then(async (result) => {
         const { root, base, manager } = getEnv();
         const paths = runPaths(root, manager.state().run.id);
         if (!windows) fs.chmodSync(paths.box, 0o700);
-        fs.renameSync(paths[name], path.join(base, 'moved'));
+        await renamePatiently(paths[name], path.join(base, 'moved')); // or there would be nothing to notice
         put(paths[name]);
         return result;
       });
@@ -197,7 +198,7 @@ describe('the folders of a run', { concurrency: true }, () => {
         assert.match(run.output, /installed/, 'the install did run');
         assert.equal(starts.length, 1, 'the main command did not start');
         assert.equal(run.output.includes(CANARY), false, 'the other folder was not read');
-        assert.equal(run.state, 'failed');
+        assert.equal(run.state, 'failed', run.problem);
         assert.match(run.problem, new RegExp(`"${name}" folder was replaced`));
         const { run: folder, blobs, sealed } = runPaths(env.root, run.id);
         assert.ok(run.problem.includes(folder), 'the page says where the rest is');

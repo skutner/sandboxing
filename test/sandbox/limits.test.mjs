@@ -45,7 +45,7 @@ describe('limits', { concurrency: true }, () => {
 
   const beats = (paths) => fs.statSync(path.join(paths.work, 'heartbeat'), { throwIfNoEntry: false })?.size ?? 0;
   async function untilAlive(paths) {
-    for (let i = 0; i < 200 && beats(paths) < 5; i += 1) await sleep(50);
+    for (let i = 0; i < 600 && beats(paths) < 5; i += 1) await sleep(50); // a busy Windows computer can take 15 seconds
     assert.ok(beats(paths) >= 5, 'the program runs');
   }
   async function assertDead(paths) {
@@ -98,7 +98,7 @@ describe('limits', { concurrency: true }, () => {
 
   test('time', async () => {
     // Starting can take seconds on a busy Windows computer.
-    const run = begin({ program: HEARTBEAT, timeoutMs: windows ? 6000 : 2000 });
+    const run = begin({ program: HEARTBEAT, timeoutMs: windows ? 15000 : 2000 });
     const { ending, confirmed } = await run.done;
     assert.deepEqual({ ending, confirmed }, { ending: 'time', confirmed: true });
     assert.ok(beats(run.paths) > 5, 'the program ran until then');
@@ -162,6 +162,16 @@ describe('limits', { concurrency: true }, () => {
     const began = Date.now();
     while (isAlive() && Date.now() - began < 8000) await sleep(50);
     assert.ok(Date.now() - began < 5000, 'the runner is gone');
+    // Windows ends the programs a moment after the runner is gone. The last sign of life counts.
+    let count = beats(model.paths);
+    let lastSign = Date.now();
+    while (Date.now() - lastSign < 500 && Date.now() - began < 8000) {
+      await sleep(20);
+      if (beats(model.paths) === count) continue;
+      count = beats(model.paths);
+      lastSign = Date.now();
+    }
+    assert.ok(lastSign - began < 5000, 'the program is gone');
     await assertDead(model.paths);
     assert.deepEqual(await killRun(ref), { confirmed: true });
   });
