@@ -293,8 +293,12 @@ export const FILE_CAPS = Object.freeze({ entries: 250000, bytes: 10 * 1024 ** 3,
  * @property {string} [problem] what went wrong, for `failed` and `stuck`
  * @property {string} [backupFolder] after a Keep: where the replaced and deleted originals are for 7 days
  *
+ * @typedef {{ folder: string, project: string, deletedAt: number }} Backup originals that a Keep replaced or
+ *   deleted: where they are, the project they belong to, and when the app deletes them
+ *
  * @typedef {object} RunManager every method throws AppError
- * @property {() => { capabilities: Capabilities, ranges: object, defaults: Limits, run: RunView | null }} state
+ * @property {() => { capabilities: Capabilities, ranges: object, defaults: Limits, run: RunView | null, backups: Backup[] }} state
+ *   `backups` holds every backup that still exists, also from runs that are no longer shown
  * @property {() => Promise<void>} checkAgain repeats the self-test
  * @property {(request: RunRequest) => Promise<{ id: string }>} start
  * @property {(id: string) => Promise<void>} stop
