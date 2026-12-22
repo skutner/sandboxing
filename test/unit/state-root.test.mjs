@@ -15,7 +15,7 @@ const notRoot = { ...posix, skip: posix.skip || (process.getuid?.() === 0 && 'ro
 const ID = '0123456789abcdef';
 
 function tempFolder(t) {
-  const folder = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'sbx-')));
+  const folder = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'sbx-')));
   t.after(() => fs.rmSync(folder, { recursive: true, force: true }));
   return folder;
 }

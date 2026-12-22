@@ -100,7 +100,7 @@ function write(root, files) {
 
 /** A private state root, a project, and `open()`, which can be called again like a restart. */
 async function setUp(t, { files = { 'a.txt': 'one\n', 'b.txt': 'two\n' }, parent = os.tmpdir(), ...defaults } = {}) {
-  const base = fs.realpathSync(fs.mkdtempSync(path.join(parent, 'sbx-')));
+  const base = fs.realpathSync.native(fs.mkdtempSync(path.join(parent, 'sbx-')));
   const project = path.join(base, 'project');
   fs.mkdirSync(project);
   write(project, files);
@@ -881,7 +881,7 @@ describe('the run manager', { concurrency: true }, () => {
   });
 
   test('the same on a disk that is really nearly full', { skip: process.platform !== 'darwin' && 'needs a macOS disk image', timeout: 120000 }, async (t) => {
-    const folder = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'sbx-disk-')));
+    const folder = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'sbx-disk-')));
     const [image, mount] = [path.join(folder, 'disk.sparseimage'), path.join(folder, 'mount')];
     const hdiutil = (...args) => execFileSync('hdiutil', [...args, '-quiet'], { timeout: 60000 });
     fs.mkdirSync(mount);

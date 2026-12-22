@@ -13,7 +13,7 @@ const MB = 1048576;
 const posix = { skip: process.platform === 'win32' && 'needs POSIX files', timeout: 20000 };
 
 function setUp(t) {
-  const run = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'sbx-')));
+  const run = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'sbx-')));
   const box = path.join(run, 'box');
   fs.mkdirSync(path.join(box, 'work'), { recursive: true });
   t.after(() => fs.rmSync(run, { recursive: true, force: true }));

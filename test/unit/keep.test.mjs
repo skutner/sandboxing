@@ -17,7 +17,7 @@ const notRoot = { ...posix, skip: posix.skip || (process.getuid?.() === 0 && 'ro
 const mac = { skip: process.platform !== 'darwin' && 'needs a macOS disk image', timeout: 180000 };
 
 function tempFolder(t) {
-  const folder = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'sbx-')));
+  const folder = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'sbx-')));
   t.after(() => fs.rmSync(folder, { recursive: true, force: true }));
   return folder;
 }

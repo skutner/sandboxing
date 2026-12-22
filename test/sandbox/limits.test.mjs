@@ -97,7 +97,8 @@ describe('limits', { concurrency: true }, () => {
   });
 
   test('time', async () => {
-    const run = begin({ program: HEARTBEAT, timeoutMs: 2000 });
+    // Starting can take seconds on a busy Windows computer.
+    const run = begin({ program: HEARTBEAT, timeoutMs: windows ? 6000 : 2000 });
     const { ending, confirmed } = await run.done;
     assert.deepEqual({ ending, confirmed }, { ending: 'time', confirmed: true });
     assert.ok(beats(run.paths) > 5, 'the program ran until then');

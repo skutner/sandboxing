@@ -7,7 +7,7 @@ import path from 'node:path';
 import { after, test } from 'node:test';
 import { diffOf } from '../../src/workspace/diff.mjs';
 
-const blobs = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'sbx-')));
+const blobs = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'sbx-')));
 after(() => fs.rmSync(blobs, { recursive: true, force: true }));
 const paths = { blobs };
 

@@ -10,7 +10,7 @@ import path from 'node:path';
 import { describe, test } from 'node:test';
 
 // A stand-in home, set before anything asks for it, so that no test can reach the real one.
-const HOME = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'sbx-home-')));
+const HOME = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'sbx-home-')));
 process.env.HOME = HOME;
 process.env.USERPROFILE = HOME;
 process.on('exit', () => fs.rmSync(HOME, { recursive: true, force: true }));
@@ -25,7 +25,7 @@ const sha = (data) => createHash('sha256').update(data).digest('hex');
 const names = (list) => list.map((entry) => entry.path);
 
 function tempFolder(t) {
-  const folder = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'sbx-')));
+  const folder = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'sbx-')));
   t.after(() => fs.rmSync(folder, { recursive: true, force: true }));
   return folder;
 }

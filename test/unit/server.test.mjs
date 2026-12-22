@@ -709,7 +709,7 @@ test('an expected error is cleaned too', async () => {
 // Folder picker
 
 test('the folder picker lists real folders only, and cannot open a name it had to change', async (t) => {
-  const folder = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'picker-')));
+  const folder = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'picker-')));
   t.after(() => fs.rmSync(folder, { recursive: true }));
   for (const name of ['b', 'a &b', ...(process.platform === 'win32' ? [] : ['a <b>', 'x\u202Ey', 'line\nbreak'])]) fs.mkdirSync(path.join(folder, name));
   fs.writeFileSync(path.join(folder, 'file.txt'), '');
@@ -730,7 +730,7 @@ test('the folder picker lists real folders only, and cannot open a name it had t
 });
 
 test('the folder picker stops at 1,000 folders and says so', async (t) => {
-  const folder = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'picker-')));
+  const folder = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'picker-')));
   t.after(() => fs.rmSync(folder, { recursive: true }));
   for (let i = 0; i < 1000; i += 1) fs.mkdirSync(path.join(folder, `f${i}`));
   const list = async () => (await app.post('api/folders', { path: folder })).json();

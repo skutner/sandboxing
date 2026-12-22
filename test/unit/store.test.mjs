@@ -15,7 +15,7 @@ import { createRunFolders, openStateRoot } from '../../src/workspace/state-root.
 const ID = '0123456789abcdef';
 
 async function openRoot(t) {
-  const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'sbx-')));
+  const base = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'sbx-')));
   t.after(() => fs.rmSync(base, { recursive: true, force: true }));
   return (await openStateRoot({ base })).root;
 }

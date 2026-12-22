@@ -20,7 +20,7 @@ const posix = { skip: process.platform === 'win32' && 'needs POSIX signals and H
  * the programs of that test for a second.
  */
 async function brokenHome(t) {
-  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'sbx-')));
+  const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'sbx-')));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const { root } = await openStateRoot({ base: home });
   const { paths } = await createRunFolders(root, '0123456789abcdef');
