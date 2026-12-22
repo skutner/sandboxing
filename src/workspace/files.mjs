@@ -5,6 +5,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { AppError, FILE_CAPS } from '../contracts.mjs';
 import { programKind } from './risky.mjs';
 
@@ -21,6 +22,22 @@ export class Unreadable extends Error {}
 export const big = Object.freeze({ bigint: true });
 export const sameFile = (a, b) => a.dev === b.dev && a.ino === b.ino;
 export const byPath = (a, b) => Buffer.compare(Buffer.from(a.path), Buffer.from(b.path));
+
+/**
+ * Renames a folder of a run. Windows can hold a folder for a moment after the last program in it
+ * ended, and says that it is not permitted. Waits up to ten seconds for that.
+ */
+export async function renameFolder(from, to, { rename = fs.rename, patient = process.platform === 'win32' } = {}) {
+  for (let tries = patient ? 100 : 1; ; tries -= 1) {
+    try {
+      await rename(from, to);
+      return;
+    } catch (error) {
+      if (tries <= 1 || !['EPERM', 'EACCES', 'EBUSY'].includes(error.code)) throw error;
+      await sleep(100);
+    }
+  }
+}
 
 /** `lstat`, or null when nothing is there. */
 export async function lstatOrNull(full) {

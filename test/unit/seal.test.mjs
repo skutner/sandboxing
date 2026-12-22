@@ -12,6 +12,7 @@ import { diffOf } from '../../src/workspace/diff.mjs';
 import { keep } from '../../src/workspace/keep.mjs';
 import { seal } from '../../src/workspace/seal.mjs';
 import { createRunFolders, lockBox, openStateRoot } from '../../src/workspace/state-root.mjs';
+import { renameFolder } from '../../src/workspace/files.mjs';
 
 const posix = { skip: process.platform === 'win32' && 'needs POSIX files', timeout: 60000 };
 const notRoot = { ...posix, skip: posix.skip || (process.getuid?.() === 0 && 'root can read everything') };
@@ -362,4 +363,22 @@ describe('seal', { concurrency: true }, () => {
     }
     assert.equal(ids.size, 4);
   });
+});
+
+test('a folder that Windows still holds for a moment is waited for, and other errors are not', async () => {
+  const failing = (times, code) => {
+    let calls = 0;
+    const rename = async () => { calls += 1; if (calls <= times) throw Object.assign(new Error(code), { code }); };
+    return { rename, calls: () => calls };
+  };
+  for (const code of ['EPERM', 'EACCES', 'EBUSY']) {
+    const busy = failing(3, code);
+    await renameFolder('a', 'b', { rename: busy.rename, patient: true });
+    assert.equal(busy.calls(), 4, code);
+  }
+  const gone = failing(1, 'ENOENT');
+  await assert.rejects(renameFolder('a', 'b', { rename: gone.rename, patient: true }), { code: 'ENOENT' });
+  const elsewhere = failing(1, 'EPERM');
+  await assert.rejects(renameFolder('a', 'b', { rename: elsewhere.rename, patient: false }), { code: 'EPERM' });
+  assert.deepEqual([gone.calls(), elsewhere.calls()], [1, 1]);
 });

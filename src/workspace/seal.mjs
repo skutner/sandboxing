@@ -6,7 +6,7 @@ import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import { AppError } from '../contracts.mjs';
 import { MAX_LINES, diffOf } from './diff.mjs';
-import { byPath, clearPartialBlobs, explain, lstatOrNull, readJson, runAll, snapshot, writeJson } from './files.mjs';
+import { byPath, clearPartialBlobs, explain, lstatOrNull, readJson, renameFolder, runAll, snapshot, writeJson } from './files.mjs';
 import { NOT_SHOWN, TURNED_BINARY, folderOfHead, looksLikeSource, repositoryRisk, risksOf } from './risky.mjs';
 import { checkIdentities, unlockBox } from './state-root.mjs';
 
@@ -27,7 +27,7 @@ async function moveAway(paths, identities) {
   if (!moved) {
     await checkIdentities(paths, identities);
     await unlockBox(paths);
-    await fs.rename(paths.box, paths.sealed);
+    await renameFolder(paths.box, paths.sealed);
   } else if ((await lstatOrNull(paths.box)) !== null) {
     throw new AppError('failed', 'The run has two sets of folders, so the app will not review it.');
   }

@@ -625,6 +625,7 @@ test('an interrupted Keep whose journal cannot be read offers another try, not F
   await page.until(() => /EACCES/.test(page.text('result-error')));
   assert.deepEqual(manager.calls.map(([name, , choice]) => [name, choice.changes]), [['keep', []]]);
   assert.equal(page.text('again'), 'Try again');
+  await page.until(() => !page.$('again').disabled, 'the button can be pressed again');
   // Meanwhile another tab found it damaged and closed the run.
   manager.keep = async () => { Object.assign(manager.state().run, { state: 'done', journal: 'damaged' }); return { written: [], conflicts: [{ path: '…', reason: 'Nobody knows.' }] }; };
   page.$('again').click();

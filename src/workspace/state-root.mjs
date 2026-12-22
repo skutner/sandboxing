@@ -10,7 +10,7 @@ import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { AppError, runPaths } from '../contracts.mjs';
-import { big, hashFile, lstatOrNull, readJournal, readJson, walk, writeJson } from './files.mjs';
+import { big, hashFile, lstatOrNull, readJournal, readJson, renameFolder, walk, writeJson } from './files.mjs';
 
 const run = promisify(execFile);
 const windows = process.platform === 'win32';
@@ -314,15 +314,10 @@ async function hideBox(paths) {
   const stat = await lstatOrNull(paths.box);
   if (stat === null) return;
   if (stat.isDirectory()) await unlockBox(paths);
-  for (let tries = windows ? 20 : 1; ; tries -= 1) {
-    try {
-      await fs.rename(paths.box, path.join(paths.run, `${HIDDEN}${randomBytes(8).toString('hex')}`));
-      return;
-    } catch (error) {
-      // Windows can hold a folder open for a moment after the last program ended.
-      if (tries <= 1) throw new AppError('failed', `The files could not be deleted yet. You can remove this folder yourself: ${paths.run}`, { cause: error });
-      await sleep(100);
-    }
+  try {
+    await renameFolder(paths.box, path.join(paths.run, `${HIDDEN}${randomBytes(8).toString('hex')}`));
+  } catch (error) {
+    throw new AppError('failed', `The files could not be deleted yet. You can remove this folder yourself: ${paths.run}`, { cause: error });
   }
 }
 
