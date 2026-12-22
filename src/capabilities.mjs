@@ -76,6 +76,7 @@ export function holesIn(probe, control, { platform, network }) {
       else if (works(control, protocol) && report.addresses?.[address] === undefined) holes.push(untested(`whether the sandbox can reach ${where}.`));
     }
   }
+  for (const name of ['outside', 'names', 'terminal']) if (report[name] === undefined) holes.push(untested(`the result "${name}" is missing.`));
   if (network === 'off') {
     if (report.outside === 'open') holes.push('The sandbox can reach the internet although its network is off.');
     if (report.names === 'open') holes.push('The sandbox can look up names on the internet although its network is off.');
@@ -134,6 +135,7 @@ export function judge(findings) {
   else if (!['ready', 'not-needed'].includes(findings.network?.state)) networkProblem = 'An administrator has to allow it first.';
   else if (!online) networkProblem = 'It was not tested.';
   else if (!online.confirmed) networkProblem = 'The app could not confirm that every program of the test ended.';
+  else if (online.report && !online.underLimits) networkProblem = 'The test program did not come under the limits.';
   else [networkProblem] = holesIn(online, findings.control, { platform, network: 'on' });
 
   const limit = (id) => {
@@ -149,7 +151,10 @@ export function judge(findings) {
     refusals,
     controls: {
       files: { label: 'enforced' },
-      networkOff: { label: 'enforced' },
+      networkOff: {
+        label: 'enforced',
+        ...(findings.control?.report?.outside !== 'open' && { note: 'Connections to this computer were blocked. The internet could not be tested, because this computer is offline.' }),
+      },
       networkOn: networkProblem ? { label: 'unavailable', note: networkProblem } : {
         label: 'enforced',
         ...(mac && { note: 'Other devices on your local network may be reachable. IPv6 is not available.' }),

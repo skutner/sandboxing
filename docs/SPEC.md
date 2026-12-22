@@ -40,6 +40,7 @@ Also `failed` (no workspace worth reviewing; shows any leftover path) and `stuck
 
 - `ending` is one of: exited, install-failed, stopped, time, memory, processes, disk, runner-lost, interrupted.
 - A failed install goes to sealing. The main command does not run.
+- On Windows the system refuses programs over the process limit, usually without saying so. Such a run can end as `exited`, and the page says that more programs cannot start.
 - If `ending` is not `exited`, the review page says files may be cut off, and nothing is ticked.
 - Recovery at start: `preparing` -> `killRun` if a marker was recorded; once confirmed, delete the run and show it as `failed`. If not confirmed, `stuck`; a retry that succeeds then deletes it, because there is nothing to review. `installing`, `running`, `stopping`, `sealing`, `stuck` -> `killRun`, then seal again from the start. `review` -> kept. `keeping` -> offer Finish. `discarding` -> continue.
 - State files live outside the box and are written to a temporary file, synced, then renamed. The app never reads its own state from the workspace.
@@ -60,7 +61,7 @@ Per run (`<root>/runs/<16 hex>/`): `run.json`, `input/` (archive), `sealed/`, `b
 ### Programs the sandbox can use
 
 MXC grants the system folders. The app adds only these, read-only, and shows them on the page:
-- **Node's install folder.** Resolve `process.execPath` and use the first rule that fits. (1) Windows: the folder of `node.exe`; inside home, refuse. (2) Inside `/opt/homebrew`: add only the Homebrew folders below. (3) In a system folder that MXC already grants, such as `/usr/bin`: add nothing. (4) Otherwise: the parent of `bin/`, which must contain `bin/node`. Rule 4 is the only automatic grant allowed inside home, for version managers such as nvm. Never home itself or a parent of it. If npm is not inside a granted folder, the page says that npm is not available; Node still runs.
+- **Node's install folder.** Resolve `process.execPath` and use the first rule that fits. (1) Windows: the folder of `node.exe`; inside home, refuse. (2) Inside `/opt/homebrew`: add only the Homebrew folders below. (3) In a system folder that MXC already grants, such as `/usr/bin`: add nothing. (4) Otherwise: `bin`, `lib` and `include` beside each other, where `bin` holds Node. Never the folder around them, and never one that contains a place for passwords or keys: with Node in `~/.local`, `share` holds the desktop's saved passwords. Rule 4 is the only automatic grant allowed inside home, for version managers such as nvm. Never home itself or a parent of it. If npm is not inside a granted folder, the page says that npm is not available; Node still runs.
 - **Homebrew**, when Node comes from it, those of the following that exist: `bin`, `sbin`, `lib`, `opt`, `Cellar`, `include`, `share`, `etc/openssl@3` and `etc/ca-certificates` under `/opt/homebrew`. Never `var` or the rest of `etc`, which can hold databases and passwords.
 - `PATH` is set explicitly: Node's folder, Homebrew's `bin` if granted, then the system folders. Other tools need an extra read-only folder chosen by the user.
 
@@ -73,7 +74,7 @@ MXC grants the system folders. The app adds only these, read-only, and shows the
   1. `(allow sysctl-read)` becomes a named list: 50 names and 6 prefixes. It is the list in anthropics/sandbox-runtime `src/sandbox/macos-sandbox-utils.ts` plus `kern.boottime`, which Node's `os.uptime()` needs, and without the three `kern.proc.` prefixes, which let sandboxed code list every running program by name (measured: about 1,270 processes; refused without them).
   2. After it: `(deny process-info*)`, then `(allow process-info* (target same-sandbox))`.
   Both of these are needed to hide other programs' environments; neither works alone.
-- **Order:** base rules, developer folder, read-only folders, writable folders, network, terminal, keychain, marker, UI. Grants never nest. Keep this order: Seatbelt uses the last matching rule.
+- **Order:** base rules, developer folder, controlling terminal, read-only folders, writable folders, network, pseudo-terminals, keychain, marker, UI. Grants never nest. Keep this order: Seatbelt uses the last matching rule.
 - **Read-only folder:** allow `file-read*`; deny `file-write* network-bind network-outbound`. **Writable folder:** allow all four.
 - **Network off:** no network rule; `(deny default)` blocks it.
 - **Network on** (the third edit; MXC's own rules leave holes here):
@@ -205,7 +206,7 @@ The last row is measured on macOS. On Linux and Windows it is expected; the star
 Required wording:
 - macOS memory: "Can go over before it is stopped. There is no fixed bound." (Reported: 658 MB peak under 512 MB, over 84 runs.)
 - macOS network on: "Other devices on your local network may be reachable. IPv6 is not available." (Local devices untested.)
-- macOS always: "Watching files for changes does not work here, so watch modes fail."
+- macOS always: "Programs that watch files for changes, such as test runners in watch mode, do not work here."
 - macOS always: "Programs that open a port, such as development servers and some test suites, do not work here."
 - macOS always: "A program can check whether a path it already knows exists."
 - Windows always: "Names of files on this drive outside your home folder can be listed."

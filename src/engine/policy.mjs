@@ -32,6 +32,10 @@ const NEVER_READABLE_IN_HOME = ['.ssh', '.gnupg', '.aws', '.azure', '.kube', '.d
   '.local/share/keyrings', '.mozilla', '.thunderbird', '.claude', '.codex', 'Library/Keychains', 'Library/Cookies', 'Library/Mail',
   'Library/Messages', 'Library/Safari', 'Library/Application Support', 'Library/Containers', 'Library/Group Containers', 'Library/Preferences'];
 
+// What a program needs from Node's own folder. The rest can belong to others: with Node in
+// ~/.local, for example, `share` holds the saved passwords of the desktop.
+const NODE_FOLDERS = ['bin', 'lib', 'include'];
+
 /** How folders compare on each OS. Ignoring case can only refuse more. */
 function comparer(platform) {
   const lib = platform === 'win32' ? path.win32 : path.posix;
@@ -54,11 +58,15 @@ function comparer(platform) {
  * @property {string} node the resolved path of the Node program
  * @property {string} [npm] the resolved folder or file of npm, if there is one
  * @property {string[]} homebrew the Homebrew folders that exist, out of HOMEBREW_FOLDERS
+ * @property {string[]} [nodeFolders] the folders that exist beside Node's `bin`, out of NODE_FOLDERS
  * @property {string} [systemRoot] Windows only
  */
 
-/** @returns {Computer} */
-export function computerFacts() {
+/**
+ * @param {string} [program] the Node program that the sandbox will use
+ * @returns {Computer}
+ */
+export function computerFacts(program = process.execPath) {
   const real = (file) => {
     try {
       return fs.realpathSync.native(file);
@@ -66,20 +74,23 @@ export function computerFacts() {
       return undefined;
     }
   };
-  const node = real(process.execPath);
+  const node = real(program);
   const beside = path.dirname(node);
   const npmPlaces = process.platform === 'win32'
     ? [path.join(beside, 'node_modules', 'npm')]
-    : [path.join(beside, 'npm'), path.join(path.dirname(process.execPath), 'npm')];
+    : [path.join(beside, 'npm'), path.join(path.dirname(program), 'npm')];
   return {
     platform: process.platform,
     home: real(os.homedir()) ?? os.homedir(),
     node,
     npm: npmPlaces.map(real).find(Boolean),
     homebrew: HOMEBREW_FOLDERS.map((name) => `${HOMEBREW}/${name}`).filter((folder) => real(folder) === folder),
+    nodeFolders: NODE_FOLDERS.map((name) => path.join(path.dirname(beside), name)).filter((folder) => real(folder) === folder),
     systemRoot: process.env.SystemRoot,
   };
 }
+
+const secretFolders = ({ platform, home }, lib) => (platform === 'win32' ? [] : [...NEVER_READABLE, ...NEVER_READABLE_IN_HOME.map((name) => lib.join(home, name))]);
 
 /**
  * The program folders that every sandbox may read, and where commands are looked up.
@@ -103,7 +114,10 @@ export function toolsFor(computer) {
     const root = lib.dirname(bin);
     if (lib.basename(node) !== 'node' || lib.basename(bin) !== 'bin') throw refused('Node is installed in an unusual place. Install it from nodejs.org or with a version manager.');
     if (within(home, root)) throw refused('Node is installed directly in your home folder, so the sandbox would have to read all of it. Install Node somewhere else.');
-    folders = [{ path: root, reason: 'Node' }];
+    const parts = computer.nodeFolders ?? [];
+    if (!parts.some((folder) => within(bin, folder)) || parts.some((folder) => !within(folder, root))) throw refused('Node is installed in an unusual place. Install it from nodejs.org or with a version manager.');
+    if (secretFolders(computer, lib).some((secret) => parts.some((folder) => within(secret, folder)))) throw refused('Node is installed in a folder that can also hold passwords or keys. Install Node somewhere else.');
+    folders = parts.map((folder) => ({ path: folder, reason: 'Node' }));
   }
   const searchPath = platform === 'win32'
     ? [bin, ...['\\System32', '', '\\System32\\Wbem', '\\System32\\WindowsPowerShell\\v1.0'].map((end) => computer.systemRoot + end)]
@@ -122,7 +136,7 @@ export function checkReadable(folder, { platform, home }, stateRoot) {
   if (within(home, folder)) throw refused('Your home folder, or a folder above it, cannot be shared. Choose a smaller folder.');
   if (platform === 'win32' && within(folder, home)) throw refused('On Windows a folder inside your home folder cannot be shared.');
   if (overlap(folder, stateRoot)) throw refused("This app's own folder cannot be shared.");
-  const secret = platform === 'win32' ? [] : [...NEVER_READABLE, ...NEVER_READABLE_IN_HOME.map((name) => lib.join(home, name))];
+  const secret = secretFolders({ platform, home }, lib);
   if (lib.parse(folder).root === folder || secret.some((name) => overlap(folder, name))) {
     throw refused('This folder can hold passwords, keys or connections to other programs, so it cannot be shared.');
   }

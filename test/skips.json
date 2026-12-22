@@ -1,5 +1,9 @@
 {
-  "darwin": {},
+  "darwin": {
+    "test/unit/engine.test.mjs": [
+      "Windows: a command of several lines is refused, because only the first would run"
+    ]
+  },
   "linux": {
     "test/unit/copy-in.test.mjs": [
       "a folder link in the middle of a path is refused even when the file is the same one",
@@ -24,6 +28,9 @@
       "the installed MXC still generates the reviewed profile, network off",
       "the installed MXC still generates the reviewed profile, network on",
       "the library that the app loads has the reviewed version, and so does its package"
+    ],
+    "test/unit/engine.test.mjs": [
+      "Windows: a command of several lines is refused, because only the first would run"
     ]
   },
   "win32": {
@@ -126,6 +133,9 @@
       "the installed MXC still generates the reviewed profile, network off",
       "the installed MXC still generates the reviewed profile, network on",
       "the library that the app loads has the reviewed version, and so does its package"
+    ],
+    "test/unit/engine.test.mjs": [
+      "a folder counts as owned by root only when every folder above it is, too"
     ]
   }
 }

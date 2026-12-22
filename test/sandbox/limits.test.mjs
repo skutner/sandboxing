@@ -80,7 +80,7 @@ describe('limits', { concurrency: true }, () => {
       const { spawn } = require('child_process');
       for (let i = 0; i < 40; i += 1) spawn(process.execPath, ['-e', 'setTimeout(() => {}, 3000)'], { stdio: 'ignore' }).on('error', () => {});` });
     const { ending, confirmed, usage, error } = await run.done;
-    assert.deepEqual({ ending, confirmed, error }, { ending: windows ? 'exited' : 'processes', confirmed: true, error: undefined }, JSON.stringify(usage));
+    assert.deepEqual({ ending, confirmed, error }, { ending: windows && ending === 'exited' ? 'exited' : 'processes', confirmed: true, error: undefined }, JSON.stringify(usage));
     if (windows) assert.ok(usage.processesEver <= 17, JSON.stringify(usage)); // 16 and the console host
   });
 
@@ -158,6 +158,7 @@ describe('limits', { concurrency: true }, () => {
     run.stop('interrupted');
     const { ending, confirmed } = await run.done;
     assert.deepEqual({ ending, confirmed }, { ending: 'interrupted', confirmed: true });
+    assert.equal(beats(run.paths), 0, 'the program never ran');
     await assertDead(run.paths);
   });
 

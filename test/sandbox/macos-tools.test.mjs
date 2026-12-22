@@ -14,10 +14,9 @@ import { inSandbox, mac, makePlace } from '../fixtures/sandbox.mjs';
 /** The computer as it would be with another Node. */
 function withNode(node) {
   assert.ok(node && fs.existsSync(node), 'this Node is not installed on this computer');
-  const real = fs.realpathSync.native(node);
-  const npm = path.join(path.dirname(node), 'npm');
-  assert.ok(fs.existsSync(npm), 'npm is installed with it');
-  return { ...computerFacts(), node: real, npm: fs.realpathSync.native(npm) };
+  const computer = computerFacts(node);
+  assert.ok(computer.npm, 'this Node has no npm');
+  return computer;
 }
 
 function versionManagerNode() {

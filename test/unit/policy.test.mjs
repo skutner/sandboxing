@@ -6,14 +6,14 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { checkReadable, findSocket, grantsFor, toolsFor } from '../../src/engine/policy.mjs';
+import { checkReadable, computerFacts, findSocket, grantsFor, toolsFor } from '../../src/engine/policy.mjs';
 
 const BREW = '/opt/homebrew';
 const HOME = '/Users/me';
 const computers = {
   homebrew: { platform: 'darwin', home: HOME, node: `${BREW}/Cellar/node/25.8.0/bin/node`, npm: `${BREW}/lib/node_modules/npm/bin/npm-cli.js`, homebrew: ['bin', 'lib', 'opt', 'Cellar', 'etc/openssl@3'].map((name) => `${BREW}/${name}`) },
-  nvm: { platform: 'darwin', home: HOME, node: `${HOME}/.nvm/versions/node/v24.1.0/bin/node`, npm: `${HOME}/.nvm/versions/node/v24.1.0/lib/node_modules/npm/bin/npm-cli.js`, homebrew: [] },
-  nodejsOrg: { platform: 'darwin', home: HOME, node: '/usr/local/bin/node', npm: '/usr/local/lib/node_modules/npm/bin/npm-cli.js', homebrew: [] },
+  nvm: { platform: 'darwin', home: HOME, node: `${HOME}/.nvm/versions/node/v24.1.0/bin/node`, npm: `${HOME}/.nvm/versions/node/v24.1.0/lib/node_modules/npm/bin/npm-cli.js`, homebrew: [], nodeFolders: ['bin', 'lib', 'include'].map((name) => `${HOME}/.nvm/versions/node/v24.1.0/${name}`) },
+  nodejsOrg: { platform: 'darwin', home: HOME, node: '/usr/local/bin/node', npm: '/usr/local/lib/node_modules/npm/bin/npm-cli.js', homebrew: [], nodeFolders: ['/usr/local/bin', '/usr/local/lib'] },
   ubuntu: { platform: 'linux', home: '/home/me', node: '/usr/bin/node', npm: '/usr/share/nodejs/npm/bin/npm-cli.js', homebrew: [] },
   windows: { platform: 'win32', home: 'C:\\Users\\me', node: 'C:\\Program Files\\nodejs\\node.exe', npm: 'C:\\Program Files\\nodejs\\node_modules\\npm', homebrew: [], systemRoot: 'C:\\Windows' },
 };
@@ -49,7 +49,7 @@ test('Node from Homebrew adds the Homebrew folders that exist, and never its set
 
 test('Node from a version manager in the home folder adds only that version', () => {
   const { folders, searchPath, npmAvailable } = toolsFor(computers.nvm);
-  assert.deepEqual(folders.map((folder) => folder.path), [`${HOME}/.nvm/versions/node/v24.1.0`]);
+  assert.deepEqual(folders.map((folder) => folder.path), ['bin', 'lib', 'include'].map((name) => `${HOME}/.nvm/versions/node/v24.1.0/${name}`));
   assert.equal(searchPath[0], `${HOME}/.nvm/versions/node/v24.1.0/bin`);
   assert.equal(npmAvailable, true);
 });
@@ -58,7 +58,25 @@ test('Node in a system folder adds nothing', () => {
   assert.deepEqual(toolsFor(computers.ubuntu).folders, []);
   assert.equal(toolsFor(computers.ubuntu).npmAvailable, true);
   // MXC does not let a sandbox read /usr/local, so this one is not a system folder.
-  assert.deepEqual(toolsFor({ ...computers.ubuntu, node: '/usr/local/bin/node' }).folders.map((folder) => folder.path), ['/usr/local']);
+  const local = { ...computers.ubuntu, node: '/usr/local/bin/node', nodeFolders: ['/usr/local/bin', '/usr/local/lib'] };
+  assert.deepEqual(toolsFor(local).folders.map((folder) => folder.path), ['/usr/local/bin', '/usr/local/lib']);
+});
+
+test("Node in ~/.local shares only Node's own folders, not the saved passwords beside them", () => {
+  const home = '/home/me';
+  const local = { ...computers.ubuntu, node: `${home}/.local/bin/node`, nodeFolders: ['bin', 'lib'].map((name) => `${home}/.local/${name}`) };
+  assert.deepEqual(toolsFor(local).folders.map((folder) => folder.path), [`${home}/.local/bin`, `${home}/.local/lib`]);
+  refusedBy(() => toolsFor({ ...local, nodeFolders: [...local.nodeFolders, `${home}/.local/share`] }), /passwords/);
+  refusedBy(() => toolsFor({ ...local, nodeFolders: [] }), /unusual place/);
+  refusedBy(() => toolsFor({ ...local, nodeFolders: [...local.nodeFolders, '/home/other'] }), /unusual place/);
+  // fnm keeps Node inside a folder that cannot be shared as a whole.
+  const fnm = `${HOME}/Library/Application Support/fnm/node-versions/v24.1.0/installation`;
+  assert.equal(toolsFor({ ...computers.nvm, node: `${fnm}/bin/node`, nodeFolders: [`${fnm}/bin`] }).folders[0].path, `${fnm}/bin`);
+});
+
+test("this computer's facts name only real folders beside Node", () => {
+  const facts = computerFacts();
+  for (const folder of facts.nodeFolders) assert.ok(/^(bin|lib|include)$/.test(path.basename(folder)) && fs.statSync(folder).isDirectory());
 });
 
 test('a Node folder that is the home folder, or above it, is refused', () => {

@@ -35,6 +35,13 @@ test('this computer can run the sandbox, and the self-test leaves nothing behind
   assert.deepEqual(fs.readdirSync(path.join(root, 'runs')), []);
 }));
 
+test('recovery stops, and keeps its record, while the end of an old self-test is not confirmed', () => withRoot(async (root) => {
+  const record = path.join(root, 'self-test.json');
+  await writeJson(record, { runId: '0123456789abcdef', refs: [{ marker: 'damaged' }], homeFile: '' });
+  assert.equal(await recoverSelfTest(root), false);
+  assert.ok(fs.existsSync(record));
+}));
+
 test('an interrupted self-test is cleaned up, and only its own file in the home folder is deleted', () => withRoot(async (root) => {
   const record = { runId: '0123456789abcdef', refs: [newRef()] };
   const other = path.join(root, 'keep.txt');

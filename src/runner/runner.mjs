@@ -10,7 +10,7 @@
 
 import { EngineError } from '../contracts.mjs';
 import { start } from '../engine/mxc.mjs';
-import { applyInRunner, killRun, refFor, requireLimits } from '../limits/index.mjs';
+import { applyInRunner, confirmLimits, killRun, refFor, requireLimits } from '../limits/index.mjs';
 import { decode, encode } from './protocol.mjs';
 
 const EXIT_MS = 4000;
@@ -53,15 +53,6 @@ async function forward(name, stream) {
   }
 }
 
-/** Every limit that was asked for must be in force before the command starts. */
-function confirmLimits(asked, actual) {
-  for (const name of ['memoryMb', 'cpuPercent', 'maxProcesses']) {
-    if (asked[name] !== undefined && !(Math.abs(actual[name] - asked[name]) < 0.5)) {
-      throw new EngineError('refused', `This computer did not apply the limit "${name}", so the command was not started.`);
-    }
-  }
-}
-
 const describeError = (error) => (error instanceof EngineError
   ? { kind: error.kind, message: error.message }
   : { kind: 'failed', message: `The run could not be managed: ${error?.message ?? error}`.slice(0, 1000) });
@@ -74,8 +65,7 @@ async function execute({ spec, limits }) {
     marker = refFor(spec.marker).marker;
     requireLimits(limits);
     applied = await applyInRunner(marker, limits);
-    const actual = applied.readBack();
-    confirmLimits(limits, actual);
+    const actual = confirmLimits(limits, applied.readBack());
     await send({ type: 'ready', limits: actual });
     if (stopping) return ended;
 

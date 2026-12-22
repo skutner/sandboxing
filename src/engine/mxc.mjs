@@ -61,18 +61,20 @@ export function describe() {
   return result;
 }
 
+/** Whether root owns a path and every folder above it. */
+export function ownedByRoot(start, ownerOf = (file) => fs.lstatSync(file).uid) {
+  for (let current = start; ; current = path.dirname(current)) {
+    if (ownerOf(current) !== 0) return false;
+    if (current === path.dirname(current)) return true;
+  }
+}
+
 /**
  * The folder with Apple's command line tools. Only root may have chosen it, because the
  * sandbox may read all of it.
  */
 function developerFolder() {
   const link = '/private/var/select/developer_dir';
-  const ownedByRoot = (start) => {
-    for (let current = start; ; current = path.dirname(current)) {
-      if (fs.lstatSync(current).uid !== 0) return false;
-      if (current === '/') return true;
-    }
-  };
   try {
     const target = fs.realpathSync.native(link);
     return ownedByRoot(link) && ownedByRoot(target) && fs.statSync(target).isDirectory() ? target : undefined;
@@ -158,6 +160,8 @@ function windowsEnvironment(env) {
 
 function check(spec) {
   if (typeof spec.command !== 'string' || spec.command.trim() === '' || spec.command.includes('\0')) throw refused('The command is empty or not valid.');
+  // cmd.exe would run only the first line and say nothing about the rest.
+  if (process.platform === 'win32' && /[\r\n]/.test(spec.command)) throw refused('On Windows the command must be a single line. Join commands with &&.');
   if (typeof spec.marker !== 'string' || !MARKER.test(spec.marker)) throw refused('The run marker is not valid.');
   if (spec.network !== 'off' && spec.network !== 'on') throw refused('The network setting is not valid.');
   if (!Number.isSafeInteger(spec.timeoutMs) || spec.timeoutMs <= 0) throw refused('The time limit is not valid.');

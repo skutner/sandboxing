@@ -44,6 +44,8 @@ export function scopeCommand(scope, limits, command) {
     ...properties.flatMap((property) => ['-p', property]), '--', ...command];
 }
 
+const hasSwap = () => (readText('/proc/swaps')?.trim().split('\n').length ?? 2) > 1; // the first line is a heading
+
 /** Reads the limits of this process's own scope. The runner calls it before the command starts. */
 export function applyInRunner(scope) {
   const group = readText('/proc/self/cgroup')?.split('\n').find((line) => line.startsWith('0::'))?.slice(3);
@@ -55,8 +57,9 @@ export function applyInRunner(scope) {
       const [quota, period] = (read('cpu.max') ?? '').split(' ').map(Number);
       const swap = read('memory.swap.max');
       return {
-        // With swap allowed, a run could use more memory than its limit.
-        memoryMb: swap === undefined || swap === '0' ? Number(read('memory.max')) / 1048576 : NaN,
+        // With swap allowed, a run could use more memory than its limit. The file is missing
+        // when the kernel does not count swap, which matters only if there is any.
+        memoryMb: swap === '0' || (swap === undefined && !hasSwap()) ? Number(read('memory.max')) / 1048576 : NaN,
         cpuPercent: (quota / period) * 100,
         maxProcesses: Number(read('pids.max')),
       };

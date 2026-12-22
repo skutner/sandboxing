@@ -42,6 +42,16 @@ export function requireLimits(limits) {
   }
 }
 
+/** Every limit that was asked for must be in force before the command starts. Returns `actual`. */
+export function confirmLimits(asked, actual) {
+  for (const name of ['memoryMb', 'cpuPercent', 'maxProcesses']) {
+    if (asked[name] !== undefined && !(Math.abs(actual[name] - asked[name]) < 0.5)) {
+      throw new EngineError('refused', `This computer did not apply the limit "${name}", so the command was not started.`);
+    }
+  }
+  return actual;
+}
+
 // Nothing else of the app's environment reaches the runner.
 const PASSED_ON = {
   darwin: [],
@@ -172,7 +182,7 @@ export function startRunner({ ref, spec, limits, onOutput = () => {}, addedEnv =
     child.stdout.destroy();
     child.stderr.destroy();
     ready.resolve(null);
-    const { confirmed } = await killRun(ref, { lost: !ended });
+    const { confirmed } = await killRun(ref, { lost: !ended || Boolean(ended.error) });
     return {
       ending: endingOf(ended, asked),
       exitCode: ended?.exitCode ?? null,

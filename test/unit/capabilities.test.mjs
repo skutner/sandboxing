@@ -54,6 +54,32 @@ function assertOfflineOnly(findings) {
   assert.ok(controls.networkOn.note);
 }
 
+test('a network test that did not come under the limits does not count', () => {
+  for (const platform of SYSTEMS) {
+    const findings = good(platform);
+    findings.online.underLimits = false;
+    assertOfflineOnly(findings);
+  }
+});
+
+test('an offline computer can still run, but the page says that the internet was not tested', () => {
+  assert.equal(judge(good()).controls.networkOff.note, undefined);
+  const findings = good();
+  findings.control.report.outside = 'ENETUNREACH';
+  findings.control.report.names = 'ENOTFOUND';
+  const { canRun, controls } = judge(findings);
+  assert.equal(canRun, true);
+  assert.match(controls.networkOff.note, /could not be tested/);
+});
+
+test('a missing result counts as a failure', () => {
+  for (const name of ['outside', 'names', 'terminal']) {
+    const findings = good();
+    delete findings.offline.report[name];
+    assertRefused(findings, new RegExp(`"${name}" is missing`));
+  }
+});
+
 test('a computer where everything works can run everything', () => {
   for (const platform of SYSTEMS) {
     const result = judge(good(platform));
