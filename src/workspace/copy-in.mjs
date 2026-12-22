@@ -41,7 +41,8 @@ async function checkSource(source, root) {
 export function isHeldBackName(name) {
   // A backup holds the same secret as the file it was made from.
   const folded = foldName(name).replace(/((\.(bak|old|orig|save|backup|copy)|~| copy)( ?\d+)?)+$/, '');
-  if (folded === '.git' || ['.npmrc', '.pypirc', '.netrc', '_netrc', '.git-credentials'].includes(folded)) return true;
+  if (folded === '.git' || ['.npmrc', '.pypirc', '.netrc', '_netrc', '.git-credentials', '.pgpass', '.htpasswd', 'credentials.json', 'kubeconfig'].includes(folded)) return true;
+  if (/^secrets\.(ya?ml|json|toml)$|\.tfvars(\.json)?$/.test(folded) || folded.startsWith('.dev.vars')) return !/(^|[._-])(example|sample|template|dist)([._-]|$)/.test(folded);
   if (folded.startsWith('.env')) return !/[._-](example|sample|template|dist)$/.test(folded);
   if (folded.endsWith('.env')) return !/(^|[._-])(example|sample|template|dist)\.env$/.test(folded);
   // Keys are often kept as id_rsa_work or id_rsa.2024. Public keys, notes and code are not secret.

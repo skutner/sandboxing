@@ -87,13 +87,13 @@ export function folderOfHead(relative) {
   return parts.pop() === 'head' ? parts.join('/') : null;
 }
 
-const SOURCE = /\.([cm]?[jt]sx?|vue|svelte|astro|html?|svg|py|pyw|ipynb|rb|pl|pm|php|sh|bash|zsh|fish|c|h|cc|cpp|cxx|hh|hpp|m|mm|swift|go|rs|java|kts?|scala|groovy|cs|csx|fs|fsx|vb|vbs|lua|r|jl|exs?|erl|hs|mli?|clj|dart|sql|nix|tf|cmake|s|asm|psm1)$/;
+const SOURCE = /\.([cm]?[jt]sx?|vue|svelte|astro|html?|svg|py|pyw|ipynb|rb|pl|pm|php|sh|bash|zsh|fish|c|h|cc|cpp|cxx|hh|hpp|m|mm|swift|go|rs|java|kts?|scala|groovy|cs|csx|fs|fsx|vb|vbs|lua|r|jl|exs?|erl|hs|mli?|clj|dart|sql|nix|tf|cmake|s|asm|psm1)$|^(dockerfile|containerfile|jenkinsfile|makefile|rakefile|gemfile|justfile|vagrantfile)(\.|$)/;
 
 /** Whether a name looks like source code or a script, which someone would run or build. */
 export const looksLikeSource = (relative) => SOURCE.test(foldName(relative.split('/').at(-1)));
 
 export const TURNED_BINARY = 'It was text and is now binary, so the change cannot be shown.';
-export const NOT_SHOWN = 'It looks like source code, but it cannot be shown in full. What you do not see could be harmful.';
+export const NOT_SHOWN = 'It looks like source code, but it may not be shown in full. What you do not see could be harmful.';
 
 /**
  * Why this file could run later on the user's computer. Empty when no rule matches.

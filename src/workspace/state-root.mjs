@@ -248,6 +248,29 @@ export async function installTools(root, version, files) {
  * a Keep is unfinished, because `backup` can then hold the only copy of a file.
  */
 export async function removeRun(paths) {
+  const expected = await requireRun(paths);
+  if (expected === null) return;
+  const journal = await readJson(expected.journal);
+  if (journal !== null && journal.state !== 'done') throw new AppError('busy', 'Keeping changes was interrupted. Finish it first, because this run can hold the only copy of a file.');
+
+  await hideBox(expected);
+  const record = path.basename(expected.record);
+  await removeEntries(expected.run, (await fs.readdir(expected.run)).filter((name) => name !== record));
+  await fs.rm(expected.record, { force: true });
+  await fs.rmdir(expected.run);
+}
+
+/** Deletes the copies of a run after its changes were kept. The records and backups stay. */
+export async function removeCopies(paths) {
+  const expected = await requireRun(paths);
+  if (expected === null) return;
+  await hideBox(expected);
+  const copies = ['box', 'sealed', 'blobs', 'input', 'baseline'].map((name) => path.basename(expected[name]));
+  await removeEntries(expected.run, (await fs.readdir(expected.run)).filter((name) => copies.includes(name) || name.startsWith(HIDDEN)));
+}
+
+/** The paths of an existing run folder inside a state root, or null when it is gone. */
+async function requireRun(paths) {
   const refused = () => new AppError('failed', 'The app refused to delete a folder that is not a run.');
   if (typeof paths?.root !== 'string' || typeof paths.run !== 'string') throw refused();
   const { root } = paths;
@@ -264,17 +287,12 @@ export async function removeRun(paths) {
   await requirePrivate(root);
   await requirePrivate(path.join(root, 'runs'));
   const stat = await lstatOrNull(expected.run);
-  if (stat === null) return;
+  if (stat === null) return null;
   if (!stat.isDirectory()) throw refused();
-  const journal = await readJson(expected.journal);
-  if (journal !== null && journal.state !== 'done') throw new AppError('busy', 'Keeping changes was interrupted. Finish it first, because this run can hold the only copy of a file.');
-
-  await hideBox(expected);
-  const record = path.basename(expected.record);
-  await removeEntries(expected.run, (await fs.readdir(expected.run)).filter((name) => name !== record));
-  await fs.rm(expected.record, { force: true });
-  await fs.rmdir(expected.run);
+  return expected;
 }
+
+const HIDDEN = 'removing-';
 
 /**
  * Gives `box` a name that was never granted, so that a process that survived in the sandbox
@@ -287,7 +305,7 @@ async function hideBox(paths) {
   if (stat.isDirectory()) await unlockBox(paths);
   for (let tries = windows ? 20 : 1; ; tries -= 1) {
     try {
-      await fs.rename(paths.box, path.join(paths.run, `removing-${randomBytes(8).toString('hex')}`));
+      await fs.rename(paths.box, path.join(paths.run, `${HIDDEN}${randomBytes(8).toString('hex')}`));
       return;
     } catch (error) {
       // Windows can hold a folder open for a moment after the last program ended.
@@ -339,10 +357,13 @@ async function removeEntries(folder, names) {
  * folder at a time, checks that it arrived in the folder it looked at, and names only entries of
  * the current folder. A swap then stops it. It also reaches paths that are too long to be named.
  *
+ * It stops at a folder on another disk, which someone mounted there and which is not from the run.
+ * What another process deleted in the meantime counts as done.
+ *
  * It removes permissions, macOS flags and access rules that stand in the way. Two of these calls
  * would follow a link put in place in that very instant: clearing the access rules of a folder
- * macOS cannot open, and changing permissions on Linux. That could unlock an outside folder for
- * its owner, but it cannot delete anything.
+ * macOS cannot open, and changing permissions on Linux. That could change who may open an outside
+ * folder, but it cannot delete anything.
  */
 export function deleteBelow() {
   const fs = require('node:fs');
@@ -359,9 +380,13 @@ export function deleteBelow() {
     if (here.dev !== stat.dev || here.ino !== stat.ino) throw new Error('A folder was replaced.');
   };
 
+  /** An access rule can even forbid looking at an entry. Then nothing is known about it. */
+  const look = (name) => {
+    try { return lstat(name); } catch { return undefined; }
+  };
   const allow = (name) => {
     try { fs.chmodSync('.', 0o700); } catch { /* a flag can forbid it; see clear() */ }
-    if (name === '.' || !lstat(name)?.isDirectory()) return;
+    if (name === '.' || !look(name)?.isDirectory()) return;
     if (mac) tool('/bin/chmod', '-h', 'u+rwx', `./${name}`);
     else fs.chmodSync(name, 0o700);
   };
@@ -369,7 +394,7 @@ export function deleteBelow() {
     if (!mac) return;
     for (const entry of new Set(['.', `./${name}`])) {
       tool('/usr/bin/chflags', '-h', 'nouchg,nouappnd', entry);
-      if (!tool('/bin/chmod', '-h', '-N', entry) && lstat(entry)?.isSymbolicLink() === false) tool('/bin/chmod', '-N', entry);
+      if (!tool('/bin/chmod', '-h', '-N', entry) && look(entry)?.isSymbolicLink() === false) tool('/bin/chmod', '-N', entry);
     }
     allow(name);
   };
@@ -384,8 +409,19 @@ export function deleteBelow() {
     }
     return undefined;
   };
+  /** Like force(), but false when the entry is gone. */
+  const unlessGone = (name, step) => {
+    try {
+      force(name, step);
+      return true;
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+      return false;
+    }
+  };
 
   let here = fs.statSync('.', big);
+  const disk = here.dev;
   let names = process.argv.slice(1);
   const above = [];
   for (;;) {
@@ -394,26 +430,27 @@ export function deleteBelow() {
       const { name, parent, rest } = above.pop();
       process.chdir('..');
       requireSame(parent);
-      force(name, () => fs.rmdirSync(name));
+      unlessGone(name, () => fs.rmdirSync(name));
       done += 1;
       here = parent;
       names = rest;
       continue;
     }
     const entry = names.pop();
-    const stat = force('.', () => lstat(entry));
+    const stat = force(String(entry), () => lstat(entry));
     if (!stat) continue;
     if (!stat.isDirectory()) {
-      force(String(entry), () => fs.unlinkSync(entry));
+      unlessGone(String(entry), () => fs.unlinkSync(entry));
       done += 1;
       continue;
     }
+    if (stat.dev !== disk) throw new Error('Another disk is mounted here.');
     let name = String(entry);
     if (!Buffer.from(name).equals(Buffer.from(entry))) {
       name = `renamed-${process.hrtime.bigint()}`; // only text can name a folder to step into
-      fs.renameSync(entry, name);
+      if (!unlessGone('.', () => fs.renameSync(entry, name))) continue;
     }
-    force(name, () => process.chdir(name));
+    if (!unlessGone(name, () => process.chdir(name))) continue;
     requireSame(stat);
     above.push({ name, parent: here, rest: names });
     here = stat;

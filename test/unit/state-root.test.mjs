@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, test } from 'node:test';
 import { runPaths } from '../../src/contracts.mjs';
-import { checkIdentities, createRunFolders, deleteBelow, installTools, lockBox, openStateRoot, removeRun, unlockBox } from '../../src/workspace/state-root.mjs';
+import { checkIdentities, createRunFolders, deleteBelow, installTools, lockBox, openStateRoot, removeCopies, removeRun, unlockBox } from '../../src/workspace/state-root.mjs';
 
 const posix = { skip: process.platform === 'win32' && 'needs POSIX files', timeout: 60000 };
 const mac = { skip: process.platform !== 'darwin' && 'needs macOS flags and access rules', timeout: 60000 };
@@ -184,6 +184,44 @@ describe('removing a run', { concurrency: true }, () => {
     assert.deepEqual(fs.readdirSync(path.join(up, 'mine')).sort(), ['dir', 'inner', 'moved', 'x']);
   });
 
+  test('counts what another process deleted in the meantime as done', posix, (t) => {
+    const base = tempFolder(t);
+    fs.mkdirSync(path.join(base, 'top/dir'), { recursive: true });
+    for (const name of ['top/a', 'top/b', 'top/dir/c']) fs.writeFileSync(path.join(base, name), '');
+    // Everything is gone right after it was looked at, as when an earlier deletion still runs.
+    const gone = `const real = fs.lstatSync; fs.lstatSync = (name, ...rest) => { const stat = real(name, ...rest); if (stat && String(name) !== 'top') require('node:child_process').spawnSync('/bin/rm', ['-r', name]); return stat; }`;
+    const { status, stderr } = spawnSync(process.execPath, ['--input-type=commonjs', '-e', `const fs = require('node:fs'); ${gone}; (${deleteBelow})()`, '--', 'top'], { cwd: base, encoding: 'utf8' });
+    assert.equal(status, 0, stderr);
+    assert.equal(fs.existsSync(path.join(base, 'top')), false);
+  });
+
+  test('removes only the copies after a Keep, never the records, the backups or outside files', async (t) => {
+    const base = tempFolder(t);
+    const { paths } = await createRunFolders((await openStateRoot({ base })).root, ID);
+    for (const folder of [paths.sealed, paths.blobs, paths.input, paths.backup]) fs.mkdirSync(folder, { recursive: true });
+    for (const file of [paths.record, paths.journal, paths.seal, paths.baseline, path.join(paths.backup, 'original'), path.join(paths.sealed, 'f'), path.join(paths.work, 'f')]) fs.writeFileSync(file, '{}');
+    fs.mkdirSync(path.join(base, 'mine'));
+    fs.writeFileSync(path.join(base, 'mine/file'), 'x');
+    fs.symlinkSync(path.join(base, 'mine'), path.join(paths.sealed, 'out'), process.platform === 'win32' ? 'junction' : 'dir');
+    await removeCopies(paths);
+    assert.deepEqual(fs.readdirSync(paths.run).sort(), ['backup', 'keep.json', 'run.json', 'seal.json']);
+    assert.deepEqual([fs.readdirSync(paths.backup), fs.readdirSync(path.join(base, 'mine'))], [['original'], ['file']]);
+    await removeCopies(paths); // safe to repeat
+    await assert.rejects(removeCopies({ ...paths, run: path.join(base, 'mine') }), { code: 'failed' });
+  });
+
+  test('stops at a disk that is mounted inside a run', posix, (t) => {
+    // Only the number of the disk is made up. A real image can stay mounted when tests run together.
+    const base = tempFolder(t);
+    for (const name of ['top/disk/inner', 'top/other']) fs.mkdirSync(path.join(base, name), { recursive: true });
+    fs.writeFileSync(path.join(base, 'top/disk/mine'), 'x');
+    const elsewhere = `const real = fs.lstatSync; fs.lstatSync = (name, ...rest) => { const stat = real(name, ...rest); if (String(name) === 'disk') stat.dev += 1n; return stat; }`;
+    const { status, stderr } = spawnSync(process.execPath, ['--input-type=commonjs', '-e', `const fs = require('node:fs'); ${elsewhere}; (${deleteBelow})()`, '--', 'top'], { cwd: base, encoding: 'utf8' });
+    assert.notEqual(status, 0);
+    assert.match(stderr, /Another disk is mounted here/);
+    assert.deepEqual(fs.readdirSync(path.join(base, 'top/disk')).sort(), ['inner', 'mine']);
+  });
+
   test('deletes files with macOS flags and access rules', mac, async (t) => {
     const base = tempFolder(t);
     const { paths } = await createRunFolders((await openStateRoot({ base })).root, ID);
@@ -196,6 +234,18 @@ describe('removing a run', { concurrency: true }, () => {
     deny(path.join(paths.work, 'rules/a/b'), 'list,search,delete,delete_child');
     deny(path.join(paths.work, 'rules/a'), 'delete_child,delete,writesecurity');
     deny(path.join(paths.work, 'rules'), 'list,search');
+    // Rules that forbid even looking at an entry.
+    fs.mkdirSync(path.join(paths.work, 'unseen/folder'), { recursive: true });
+    for (const name of ['unseen/a', 'unseen/b', 'unseen/folder/c']) fs.writeFileSync(path.join(paths.work, name), 'x');
+    for (const [name, what] of [['a', 'readattr'], ['b', 'readsecurity'], ['folder', 'readattr,readsecurity']]) deny(path.join(paths.work, 'unseen', name), what);
+    // A link to an outside file in a folder with a flag, so that the flag is cleared while the link is there.
+    fs.mkdirSync(path.join(paths.work, 'flagged'));
+    for (const [name, to] of [['out', 'mine'], ['out-file', 'mine/file']]) fs.symlinkSync(path.join(base, to), path.join(paths.work, 'flagged', name));
+    execFileSync('/usr/bin/chflags', ['uchg', path.join(paths.work, 'flagged')]);
+    // Alone in its folder: clearing the way for one entry already opens the folder for the others.
+    fs.mkdirSync(path.join(paths.work, 'flagged-too'));
+    fs.symlinkSync(path.join(base, 'mine'), path.join(paths.work, 'flagged-too/out'));
+    execFileSync('/usr/bin/chflags', ['uchg', path.join(paths.work, 'flagged-too')]);
     execFileSync('/usr/bin/chflags', ['uchg', path.join(paths.work, 'flag/f'), path.join(paths.work, 'flag'), path.join(paths.work, 'flags/inner'), path.join(paths.work, 'both')]);
     await removeRun(paths);
     assert.equal(fs.existsSync(paths.run), false);

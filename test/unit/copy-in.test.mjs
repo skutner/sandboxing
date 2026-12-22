@@ -203,9 +203,10 @@ describe('copy-in', { concurrency: true }, () => {
   test('folds names before deciding what to hold back', () => {
     for (const name of ['.git', '.GIT', '.gi\u200Ct', '.git.', '.git ', '.Env', '.ENV.production', 'ID_RSA', 'x.Pem',
       'prod.env', 'app.production.env', 'terraform.tfstate', 'x.tfstate.backup', '.terraform.tfstate.lock.info', '.npmrc.bak', '.env.old', 'server.pem.bak', 'tls.key~',
-      'id_rsa.bak', 'id_rsa.old', 'id_rsa~', 'id_rsa copy', 'id_rsa copy 2', 'id_rsa_work', 'id_ed25519-2024', 'id_ecdsa_sk', 'id_rsa.backup.2']) assert.ok(isHeldBackName(name), JSON.stringify(name));
+      'id_rsa.bak', 'id_rsa.old', 'id_rsa~', 'id_rsa copy', 'id_rsa copy 2', 'id_rsa_work', 'id_ed25519-2024', 'id_ecdsa_sk', 'id_rsa.backup.2',
+      '.dev.vars', '.dev.vars.production', '.pgpass', '.htpasswd', 'credentials.json', 'kubeconfig', 'secrets.yml', 'secrets.YAML', 'secrets.toml', 'terraform.tfvars', 'prod.auto.tfvars.json', 'credentials.json.bak']) assert.ok(isHeldBackName(name), JSON.stringify(name));
     for (const name of ['.gitignore', '.github', 'git', 'environment', '.env.example', '.ENV.Sample', 'id_rsa.pub', 'monkey',
-      'example.env', 'app.example.env', 'environment.md', 'id_rsa.md', 'id_rsa_test.go', 'id_rsafoo', 'id_rsa_work.pub', 'tfstate.go', 'README.bak', '.yarnrc.yml']) assert.ok(!isHeldBackName(name), JSON.stringify(name));
+      'example.env', 'app.example.env', 'environment.md', 'id_rsa.md', 'id_rsa_test.go', 'id_rsafoo', 'id_rsa_work.pub', 'tfstate.go', 'README.bak', '.yarnrc.yml', 'secrets.example.yml', 'example.tfvars', '.dev.vars.example', 'secrets.js', 'credentials.js', 'secrets.md']) assert.ok(!isHeldBackName(name), JSON.stringify(name));
   });
 
   test('finds a private key inside JSON, but not a text that mentions one', () => {
