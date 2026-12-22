@@ -8,6 +8,7 @@ import koffi from 'koffi';
 const EXTENDED_LIMITS = 9;
 const CPU_RATE = 15;
 const BASIC_ACCOUNTING = 1;
+const PROCESS_LIST = 3;
 
 const LIMIT_ACTIVE_PROCESS = 0x8;
 const LIMIT_JOB_MEMORY = 0x200;
@@ -59,6 +60,11 @@ export function enterLimitedJob({ memoryMb, cpuPercent, maxProcesses }) {
   return {
     // The handle stays open for the life of this process; closing it ends the whole job.
     job,
+    pids() {
+      const list = Buffer.alloc(8 + 8 * 256);
+      check(queryInfo(job, PROCESS_LIST, list, list.length, null), 'Reading the job processes');
+      return Array.from({ length: list.readUInt32LE(4) }, (_, i) => Number(list.readBigUInt64LE(8 + 8 * i)));
+    },
     usage() {
       const now = Buffer.alloc(144);
       check(queryInfo(job, EXTENDED_LIMITS, now, now.length, null), 'Reading the job limits');

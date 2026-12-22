@@ -37,7 +37,7 @@ function readReport(workspace, name) {
   }
 }
 
-function prepare(mode, value, { limits, timeoutMs = 30000, targets } = {}) {
+function prepare(mode, value, { limits, timeoutMs = 30000, targets, network = false, command: rawCommand } = {}) {
   const id = randomUUID();
   const workspace = path.join(base, id);
   fs.mkdirSync(workspace);
@@ -45,9 +45,10 @@ function prepare(mode, value, { limits, timeoutMs = 30000, targets } = {}) {
   const quote = (text) => `"${text}"`;
   const job = {
     marker: `dev.sandboxing.run.${id}`,
-    command: [node, workload, mode, workspace, String(value ?? '')].map(quote).join(' '),
+    command: rawCommand ?? [node, workload, mode, workspace, String(value ?? '')].map(quote).join(' '),
     workspace,
     readonlyPaths: [...toolPaths, here],
+    network,
     limits,
     skipLimits: !limits,
     timeoutMs,
@@ -60,7 +61,8 @@ function prepare(mode, value, { limits, timeoutMs = 30000, targets } = {}) {
   let unit;
   if (process.platform === 'linux' && limits) {
     unit = `sandbox-check-${id}`;
-    const properties = ['MemorySwapMax=0', 'KillMode=control-group'];
+    // Without OOMPolicy=continue, systemd also ends the runner, which then cannot report.
+    const properties = ['MemorySwapMax=0', 'OOMPolicy=continue'];
     if (limits.memoryMb) properties.push(`MemoryMax=${limits.memoryMb}M`);
     if (limits.cpuPercent) properties.push(`CPUQuota=${limits.cpuPercent}%`);
     if (limits.maxProcesses) properties.push(`TasksMax=${limits.maxProcesses}`);
@@ -88,7 +90,7 @@ async function run(mode, value, options) {
 }
 
 const brief = (outcome) => JSON.stringify(outcome.error ?? {
-  exitCode: outcome.exitCode, timedOut: outcome.timedOut, usage: outcome.usage, stderr: outcome.stderr?.slice(-200) || undefined,
+  exitCode: outcome.exitCode, timedOut: outcome.timedOut, joinedOuterJob: outcome.joinedOuterJob, usage: outcome.usage, stderr: outcome.stderr?.slice(-200) || undefined,
 });
 
 async function checkIsolation() {
@@ -104,9 +106,10 @@ async function checkIsolation() {
   fs.rmSync(outsideFile, { force: true });
 
   const contained = await run('grandchild', 'escape', { targets });
+  const leaked = fs.existsSync(outsideFile);
+  const online = await run('grandchild', 'escape', { targets, network: true });
   const inside = contained.report('escape');
   server.close();
-  const leaked = fs.existsSync(outsideFile);
 
   if (!inside) {
     record('Isolation', false, `the test program did not report: ${brief(contained.outcome)}`);
@@ -116,9 +119,16 @@ async function checkIsolation() {
   record('Isolation: the workspace is usable', inside.insideWrite === 'succeeded', `write inside: ${inside.insideWrite}`);
   for (const key of ['readHome', 'listHome', 'writeOutside', 'internet', 'localhost', 'localNetwork', 'secretInEnvironment']) {
     const controlWorks = open.has(free?.[key]);
-    record(`Isolation: ${key}`, controlWorks && !open.has(inside[key]) && !(key === 'writeOutside' && leaked),
-      `without sandbox: ${free?.[key]}, inside: ${inside[key]}`);
+    // What counts for writes is the real disk: bubblewrap lets them succeed in a throwaway copy.
+    const escaped = key === 'writeOutside' ? leaked : open.has(inside[key]);
+    record(`Isolation: ${key}`, controlWorks && !escaped,
+      `without sandbox: ${free?.[key]}, inside: ${inside[key]}${key === 'writeOutside' ? `, file on the real disk: ${leaked ? 'yes' : 'no'}` : ''}`);
   }
+
+  const net2 = online.report('escape');
+  record('Network on: the internet works, this computer stays blocked',
+    Boolean(net2 && net2.internet === 'connected' && net2.localhost !== 'connected' && !open.has(net2.readHome)),
+    net2 ? `internet: ${net2.internet}, localhost: ${net2.localhost}, local network address: ${net2.localNetwork}, home: ${net2.readHome}` : brief(online.outcome));
 }
 
 const MEMORY_LIMIT = 512;
@@ -180,6 +190,22 @@ async function checkCleanup() {
     first ? `the orphan ${before === after ? 'stopped' : 'is still running'}` : 'the orphan never started');
 }
 
+// Windows only: which programs start at all, how long that takes, and whether they
+// join the outer job. cmd.exe does not load USER32, so it works where others fail.
+async function checkWindowsStart() {
+  const commands = {
+    'cmd.exe': 'cmd.exe /d /c for /L %i in (1,1,2000000) do @rem',
+    'whoami.exe': 'whoami.exe',
+    'node.exe': `"${node}" --version`,
+  };
+  for (const [name, command] of Object.entries(commands)) {
+    const began = Date.now();
+    const { outcome } = await run('', '', { command, limits: { memoryMb: 1024, maxProcesses: 30 } });
+    record(`Windows start: ${name}`, outcome.exitCode === 0 && outcome.joinedOuterJob === true,
+      `${Date.now() - began} ms. ${brief(outcome)}`);
+  }
+}
+
 async function checkLoosening() {
   if (process.platform !== 'linux') return;
   const group = fs.readFileSync('/proc/self/cgroup', 'utf8').trim().split('::')[1];
@@ -202,6 +228,7 @@ try {
   if (!support.isSupported) {
     record('MXC can run here', false, support.reason);
   } else {
+    if (process.platform === 'win32') await checkWindowsStart();
     await Promise.all([checkIsolation(), checkProcesses(), checkCleanup(), checkLoosening()]);
     await checkMemory();
     await checkCpu(); // alone, because other work would distort the measurement

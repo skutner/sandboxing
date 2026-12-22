@@ -8,6 +8,7 @@
 // macOS:   a watcher thread stops the run when it goes over.
 
 import fs from 'node:fs';
+import path from 'node:path';
 import { spawn } from '@microsoft/mxc-sdk/v1';
 
 const job = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
@@ -28,6 +29,18 @@ async function collect(stream) {
   return text.slice(-4000);
 }
 
+// Where each OS needs its own settings to start ordinary tools.
+const containment = {
+  darwin: () => ({ type: 'seatbelt', config: { extraMachLookups: [job.marker] } }),
+  // Node resolves every parent of a script file, up to the drive root.
+  win32: () => ({ type: 'processcontainer', config: { filesystem: { enumeratePaths: [path.parse(job.workspace).root] } } }),
+  linux: () => ({ type: 'bubblewrap' }),
+};
+// Windows programs that load USER32, Node included, cannot start with the UI turned off.
+const ui = process.platform === 'win32'
+  ? { disable: false, clipboard: 'none', allowInputInjection: false }
+  : { disable: true };
+
 let windowsJob;
 let watcher;
 try {
@@ -45,16 +58,18 @@ try {
     command: job.command,
     workingDirectory: job.workspace,
     filesystem: { readwritePaths: [job.workspace], readonlyPaths: job.readonlyPaths },
-    network: { egress: { default: 'deny' }, ingress: { default: 'deny', hostLoopback: 'deny' } },
+    network: { egress: { default: job.network ? 'allow' : 'deny' }, ingress: { default: 'deny', hostLoopback: 'deny' } },
+    ui,
     environment: job.environment,
     inheritDefaultEnvironment: true,
     timeoutMs: job.timeoutMs,
-    containment: process.platform === 'darwin'
-      ? { type: 'seatbelt', config: { extraMachLookups: [job.marker] } }
-      : { type: 'process' },
+    containment: containment[process.platform](),
   });
   child.standardInput?.end();
 
+  if (windowsJob) {
+    outcome.joinedOuterJob = windowsJob.pids().includes(child.id);
+  }
   const output = Promise.all([collect(child.standardOutput), collect(child.standardError)]);
   Object.assign(outcome, await child.wait());
   outcome.warnings = [...child.warnings];
@@ -64,7 +79,7 @@ try {
     new Promise((resolve) => setTimeout(() => resolve(['', 'output did not close']), 2000)),
   ]);
 } catch (error) {
-  outcome.error = { code: error.code, message: error.message, nativeCode: error.nativeCode };
+  outcome.error = { code: error.code, message: error.message, nativeCode: error.nativeCode, remediation: error.remediation };
 }
 
 if (watcher) outcome.usage = await watcher.finish();

@@ -28,7 +28,7 @@ jobs:
           node-version: 24
       - run: npm ci --no-audit --no-fund
       - name: Install bubblewrap
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq bubblewrap && dpkg -s bubblewrap | grep '^Version'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq bubblewrap slirp4netns iptables iproute2 && dpkg -s bubblewrap | grep '^Version'
       - name: Does bubblewrap work without extra setup?
         run: |
           if bwrap --unshare-all --ro-bind / / true; then
@@ -75,5 +75,5 @@ jobs:
         run: |
           $v = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
           $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole('Administrators')
-          "Windows $($v.EditionID) $($v.DisplayVersion), build $($v.CurrentBuild).$($v.UBR), administrator: $admin" | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
+          "Windows $($v.EditionID) $($v.DisplayVersion), build $($v.CurrentBuild).$($v.UBR), administrator: $admin, session: $((Get-Process -Id $PID).SessionId)" | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
       - run: npm run check:limits

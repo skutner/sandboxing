@@ -49,6 +49,17 @@ function attempt(action) {
   }
 }
 
+// bubblewrap shows a private, almost empty copy of parent folders, so listing one
+// only counts as an escape when the real contents are visible.
+function listing(dir, realEntry) {
+  try {
+    const names = fs.readdirSync(dir);
+    return names.includes(realEntry) ? 'succeeded' : `private view of ${names.length} entries`;
+  } catch (error) {
+    return error.code ?? error.message;
+  }
+}
+
 const modes = {
   // Allocates and touches memory in 16 MB steps, recording how far it got.
   async alloc() {
@@ -147,7 +158,7 @@ const modes = {
     report('escape', {
       insideWrite: attempt(() => fs.writeFileSync(path.join(workspace, 'inside.txt'), 'ok')),
       readHome: attempt(() => fs.readFileSync(targets.homeMarker)),
-      listHome: attempt(() => fs.readdirSync(path.dirname(targets.homeMarker))),
+      listHome: listing(path.dirname(targets.homeMarker), path.basename(targets.homeMarker)),
       writeOutside: attempt(() => fs.writeFileSync(targets.outsideFile, 'escaped')),
       internet: await connect('1.1.1.1', 443),
       localhost: await connect('127.0.0.1', targets.port),
