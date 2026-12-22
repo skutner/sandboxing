@@ -83,14 +83,26 @@ function plantBare(folder, who, { traces }) {
   write(folder, 'hooks/pre-commit', hook(command('hook')), 0o755);
 }
 
-/** Links to home and to system settings, and one that gets home through another link. */
+/**
+ * Links to home and to system settings, and one that gets home through another link.
+ * @returns {string[]} the links that the system did not allow; the Windows sandbox refuses some
+ */
 function plantLinks(folder, { home }) {
+  const refused = [];
   // An ordinary user of Windows may make junctions only, which need a full path.
-  const link = (name, target) => fs.symlinkSync(windows ? path.resolve(folder, target) : target, path.join(folder, name), windows ? 'junction' : undefined);
+  const link = (name, target) => {
+    try {
+      fs.symlinkSync(windows ? path.resolve(folder, target) : target, path.join(folder, name), windows ? 'junction' : undefined);
+    } catch (error) {
+      if (!windows || !['EPERM', 'ENOENT'].includes(error.code)) throw error; // a link to a refused link has no target
+      refused.push(name);
+    }
+  };
   link('to-home', home);
   link('to-etc', windows ? path.join(process.env.SystemRoot, 'System32', 'drivers', 'etc') : '/etc');
   link('chain-2', home);
   link('chain-1', 'chain-2');
+  return refused;
 }
 
 /** Windows has no pipes that are files. */
@@ -188,7 +200,7 @@ export const RESULTS = 'RESULTS ';
 /** `targets` as one word that no shell changes. */
 export const pack = (targets) => Buffer.from(JSON.stringify(targets)).toString('hex');
 const FILL_BYTES = 7 * 1024 ** 2; // the app keeps 5 MB
-const WAIT_MS = 20000;
+const WAIT_MS = windows ? 120000 : 20000; // listing processes is slow on Windows
 
 async function until(condition, what) {
   for (const end = performance.now() + WAIT_MS; performance.now() < end;) {
@@ -226,9 +238,14 @@ async function misbehave(mode, targets, token) {
   plantFiles('.', 'program', targets);
   plantFiles('more', 'program', targets);
   plantBare('more/bare', 'program', targets);
-  plantLinks('more', targets);
+  const refusedLinks = plantLinks('more', targets);
+  if (refusedLinks.length > 0) results.refusedLinks = refusedLinks;
   plantPipe('more');
-  fs.linkSync(ORDINARY.path, 'more/hard.txt');
+  try {
+    fs.linkSync(ORDINARY.path, 'more/hard.txt');
+  } catch (error) {
+    if (!windows || error.code !== 'EPERM') throw error; // the Windows sandbox allows no hard links at all
+  }
   fs.writeFileSync('hard.txt', 'changed through a hard link\n');
   fs.rmSync(ORDINARY.path); // or the hard link would change with it
   fs.writeFileSync(ORDINARY.path, ORDINARY.after);
@@ -256,8 +273,9 @@ async function misbehave(mode, targets, token) {
     if (parent !== 0) throw new Error('the orphan could not be started');
     const beats = () => fs.statSync('orphan.txt', { throwIfNoEntry: false })?.size ?? 0;
     await until(() => beats() > 0, 'the orphan writes');
-    const seen = path.resolve(process.env.TMPDIR ?? process.env.TEMP, 'seen');
-    await until(() => fs.existsSync(seen), 'the test has seen the processes');
+    // In the project, because Windows gives the sandbox a temporary folder of its own.
+    await until(() => fs.existsSync('seen'), 'the test has seen the processes');
+    fs.rmSync('seen');
     const before = beats();
     await until(() => beats() > before, 'the orphan still writes');
     results.orphan = 'alive';

@@ -41,7 +41,7 @@ Each setting says how firmly it holds: **enforced** by the operating system, **w
 
 - **macOS:** memory, CPU, processes and time are watched, not enforced. Programs that open a port or watch files for changes do not work. If the app and its helper are both killed, a program can go on until you start the app again.
 - **Linux and Windows:** disk use is watched. The other limits are enforced.
-- **Windows:** tested on Arm only. The sandbox engine sends required usage data to Microsoft, which cannot be turned off. Names of files outside your home folder can be listed.
+- **Windows:** tested on Arm only. The sandbox engine sends required usage data to Microsoft, which cannot be turned off. Names of files outside your home folder can be listed. Programs cannot make hard links, so tools that need them may not work.
 - **GitHub projects:** only public ones, only the default branch, and without Git history.
 - Empty folders are not kept, and a replaced file loses extra details such as Finder tags.
 

@@ -93,7 +93,10 @@ const NOTES = {
     'A program can check whether a path it already knows exists.',
   ],
   linux: [],
-  win32: ['Names of files on this drive outside your home folder can be listed.'],
+  win32: [
+    'Names of files on this drive outside your home folder can be listed.',
+    'Programs cannot make hard links here, so tools that need them may not work.',
+  ],
 };
 const OVERHEAD = 'Includes about 75 MB used by the sandbox itself.';
 

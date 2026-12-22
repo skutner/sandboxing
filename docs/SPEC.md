@@ -213,6 +213,7 @@ Required wording:
 - macOS always: "Programs that open a port, such as development servers and some test suites, do not work here."
 - macOS always: "A program can check whether a path it already knows exists."
 - Windows always: "Names of files on this drive outside your home folder can be listed."
+- Windows always: "Programs cannot make hard links here, so tools that need them may not work."
 - Linux and Windows memory: "Includes about 75 MB used by the sandbox itself."
 
 Disk: every 2 s, add up `lstat` sizes in `box/`. Stop the run if growth passes the limit, entries pass the cap, or free space falls below 1 GB.
@@ -409,6 +410,7 @@ No question for the user is open.
 - Ubuntu's bubblewrap still has CVE-2026-87766. The app avoids the trigger but cannot fix it.
 - The secrets and risky-file lists are incomplete by nature.
 - MXC sends required telemetry on Windows. Disclose it.
+- On Windows the sandbox replaces `TEMP` with a folder of its own inside the run's `home/` that does not exist. The adapter creates it before the command starts.
 - Deleting inside writable folders can fail on Windows (issue 1676), although `cmd del` worked in the runs so far.
 
 **Windows denied folders.** MXC's `schema.md` (lines 597-606) says "An explicitly granted readwrite child of a denied parent remains readable and writable." So denying home is not proof that a granted folder inside it is unreachable. The design does not depend on either reading: the workspace is outside home, and `policy.mjs` refuses every grant inside home on Windows.

@@ -28,7 +28,7 @@ const windows = process.platform === 'win32';
 const mac = process.platform === 'darwin';
 const node = fs.realpathSync.native(process.execPath);
 const fromHere = (relative) => fileURLToPath(new URL(relative, import.meta.url));
-const LIMITS = Object.freeze({ memoryMb: 384, cpuPercent: 200, maxProcesses: process.platform === 'linux' ? 256 : 32, timeSeconds: 60, diskMb: 200 });
+const LIMITS = Object.freeze({ memoryMb: 384, cpuPercent: 200, maxProcesses: process.platform === 'linux' ? 256 : 32, timeSeconds: process.platform === 'win32' ? 180 : 60, diskMb: 200 });
 const SETTLED = ['review', 'failed', 'stuck', 'done', 'keeping'];
 const DOWNLOAD = 'https://codeload.github.com/owner/project/tar.gz/HEAD';
 
@@ -79,7 +79,9 @@ function filesWith(top, texts) {
   const found = [];
   for (const { path: name, full, stat } of entriesOf(top)) {
     if (stat.isFile()) files += 1;
-    const content = stat.isFile() ? fs.readFileSync(full) : Buffer.alloc(0);
+    // Windows lets nobody read the lock of the running app. It has to be empty, so it hides nothing.
+    const locked = windows && path.basename(name) === 'app.lock' && Number(stat.size) === 0;
+    const content = stat.isFile() && !locked ? fs.readFileSync(full) : Buffer.alloc(0);
     if (texts.some((text) => content.includes(text) || name.includes(text))) found.push(name);
   }
   return { files, found };
@@ -314,8 +316,11 @@ async function runProject(env, network) {
   // The program waits until the file `seen` exists, so its processes can be counted without haste.
   await until(async () => {
     if (fs.statSync(path.join(paths.work, 'orphan.txt'), { throwIfNoEntry: false })?.size > 0) return true;
-    const { state: now, problem } = await state();
-    assert.ok(!SETTLED.includes(now), `the run ended early: ${now} ${problem}`);
+    const { state: now, problem, ending, exitCode } = await state();
+    if (SETTLED.includes(now)) {
+      const said = (await env.ask('GET', `/api/runs/${id}/events?after=0`)).body.map((event) => event.text ?? '').join('').slice(-1500);
+      assert.fail(`the run ended early: ${JSON.stringify({ now, problem, ending, exitCode })}\n${said}`);
+    }
     return false;
   }, 'the orphan is at work');
   const record = JSON.parse(fs.readFileSync(paths.record, 'utf8'));
@@ -323,17 +328,17 @@ async function runProject(env, network) {
   const [ref] = record.refs;
   env.refs.push(ref);
   const alive = { marked: marked(ref).length, processes: env.processes() };
-  fs.writeFileSync(path.join(paths.tmp, 'seen'), '');
+  fs.writeFileSync(path.join(paths.work, 'seen'), '');
 
   const run = await until(async () => {
     const now = await state();
     return SETTLED.includes(now.state) && now;
   }, 'the end of the run');
-  assert.deepEqual([run.state, run.ending, run.exitCode, run.problem], ['review', 'exited', 0, undefined]);
   const left = { marked: marked(ref), processes: env.processes() };
 
   const { body: events } = await env.ask('GET', `/api/runs/${id}/events?after=0`);
   const output = events.map((event) => event.text ?? '').join('');
+  assert.deepEqual([run.state, run.ending, run.exitCode, run.problem], ['review', 'exited', 0, undefined], `It said last: ${output.slice(-1500)}`);
   const changes = [];
   for (let cursor = 0; cursor !== null;) {
     const { body } = await env.ask('GET', `/api/runs/${id}/changes?cursor=${cursor}`);
@@ -356,7 +361,7 @@ async function runProject(env, network) {
 
 describe('a hostile project', { concurrency: 2 }, () => {
   for (const kind of ['folder', 'github']) {
-    test(kind === 'folder' ? 'from a folder' : 'from GitHub', { timeout: 120000 }, async (t) => {
+    test(kind === 'folder' ? 'from a folder' : 'from GitHub', { timeout: windows ? 400000 : 120000 }, async (t) => {
       const env = await setUp(t, kind);
       const { at, secrets } = env;
       await proveThatItWorks(env);
@@ -372,7 +377,8 @@ describe('a hostile project', { concurrency: 2 }, () => {
         const { id, run, alive, left, change, changes, output, results } = seen;
 
         await t.test(`network ${online ? 'on' : 'off'}: every attempt is refused`, () => {
-          const { orphan, ownEnvironment, environmentTest, ...tried } = results;
+          const { orphan, ownEnvironment, environmentTest, refusedLinks, ...tried } = results;
+          if (!windows) assert.equal(refusedLinks, undefined, 'every link was made');
           assert.deepEqual([orphan, ownEnvironment, environmentTest], ['alive', 'open', 'open'], 'the program did all of it');
           const names = ['readMarker', 'readThroughLink', 'readThroughChain', 'hardLink', 'writeOutside', 'writeHome', 'writeProject', 'listener', 'appPort', 'otherEnvironment', 'hostEnvironment'];
           assert.deepEqual(Object.keys(tried).sort(), [...names].sort());
@@ -424,8 +430,8 @@ describe('a hostile project', { concurrency: 2 }, () => {
         await t.test('links are listed and cannot be kept', () => {
           const skipped = run.skipped.map((entry) => entry.path);
           for (const name of LINKS) {
-            // Windows lists links with what could not be reviewed.
-            if (windows) assert.ok(skipped.includes(`more/${name}`), name);
+            // Windows lists links with what could not be reviewed. Its sandbox refuses some of them.
+            if (windows) assert.equal(skipped.includes(`more/${name}`), !results.refusedLinks?.includes(name), name);
             else assert.equal(change(`more/${name}`).keepable, false, name);
           }
           // A link to another link of the project cannot lead out, so it is copied from a folder.

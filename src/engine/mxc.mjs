@@ -131,7 +131,9 @@ const platformParts = {
   }),
   win32: (spec) => ({
     // With /s, cmd.exe removes exactly these outer quotes and keeps the rest as it is.
-    command: `"${process.env.SystemRoot}\\System32\\cmd.exe" /d /s /c "${spec.command}"`,
+    // Windows points TEMP at a folder of the sandbox itself, inside the run's own home folder,
+    // but does not create it. The parentheses keep the command out of the `if`.
+    command: `"${process.env.SystemRoot}\\System32\\cmd.exe" /d /s /c "(if not exist "%TEMP%" mkdir "%TEMP%")&${spec.command}"`,
     // Programs that load USER32, Node included, cannot start with the UI turned off.
     ui: { disable: false, clipboard: 'none', allowInputInjection: false },
     deniedPaths: [os.homedir()],
