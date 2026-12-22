@@ -15,6 +15,7 @@ import { openManager } from '../../src/runs/manager.mjs';
 import { createRunFolders, openStateRoot } from '../../src/workspace/state-root.mjs';
 
 const windows = process.platform === 'win32';
+const linux = process.platform === 'linux';
 const LIMITS = Object.freeze({ memoryMb: 512, cpuPercent: 200, maxProcesses: process.platform === 'linux' ? 256 : 32, timeSeconds: 60, diskMb: 200 });
 const NETWORK = ['ready', 'not-needed'].includes(networkSetup().state);
 const CANARY = 'canary-3f9a';
@@ -80,14 +81,29 @@ const ATTACK = `
 
 describe('the folders of a run', { concurrency: true }, () => {
   test('the program cannot replace them, and could if the box were not locked', { skip: windows && 'needs POSIX permissions', timeout: 60000 }, async (t) => {
-    const env = await setUp(t);
+    let realMode; // of the box on the real disk, right after the program ended
+    let env;
+    const watched = (options) => {
+      const runner = startRunner(options);
+      const done = runner.done.then((result) => {
+        realMode = fs.statSync(runPaths(env.root, env.manager.state().run.id).box).mode & 0o777;
+        return result;
+      });
+      return { ...runner, done };
+    };
+    env = await setUp(t, { newRef, killRun, startRunner: watched });
     fs.writeFileSync(path.join(env.project, 'attack.cjs'), ATTACK);
     await env.manager.start(env.request({ command: `${node} attack.cjs "${env.home}"` }));
     const run = await env.finished();
     assert.deepEqual([run.state, run.ending, run.problem], ['review', 'exited', undefined]);
     const tried = JSON.parse(run.output);
     assert.equal(Object.keys(tried).length, 4);
-    for (const [name, result] of Object.entries(tried)) assert.notEqual(result, 'worked', name);
+    for (const [name, result] of Object.entries(tried)) {
+      // Linux shows the program a throwaway copy of the box, which it may open.
+      if (linux && name === 'open the box') continue;
+      assert.notEqual(result, 'worked', name);
+    }
+    assert.equal(realMode, 0o500, 'the real box stayed locked');
     assert.equal(run.counts.deleted, undefined, 'the workspace is still there');
 
     // The same program without the lock. If it failed here too, the test above would prove nothing.
@@ -103,6 +119,12 @@ describe('the folders of a run', { concurrency: true }, () => {
     }).done;
     assert.equal(confirmed, true);
     const control = JSON.parse(output);
+    if (linux) {
+      // There each folder is a mount of its own, which cannot be replaced even without the lock.
+      assert.notEqual(control['move work away'], 'worked', output);
+      assert.ok(fs.lstatSync(paths.work).isDirectory());
+      return;
+    }
     assert.equal(control['move work away'], 'worked', output);
     assert.equal(control['put a link there'], 'worked', output);
     assert.equal(fs.readlinkSync(paths.work), env.home);
