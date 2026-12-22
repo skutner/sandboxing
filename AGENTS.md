@@ -21,13 +21,35 @@ A local app that runs a project, from a folder or a GitHub URL, inside a light O
 - Never run git or any project tool on the host over an untrusted folder.
 - Do not describe the sandbox as safe for unknown code. It shares the host kernel, so unknown code belongs in a VM.
 
-## Current state
-
-There is no application code yet. `prototypes/limits/` holds the programs that prove the resource limits work around MXC.
+## Commands
 
 - `npm ci` installs the dependencies. Install scripts are turned off in `.npmrc`.
-- `npm run check:limits` checks isolation and limits on the current computer, in about 15 seconds. `.github/workflows/limit-checks.yml` runs the same checks on Linux and Windows.
+- `npm start` starts the app. Add `-- --no-browser` or `-- --port <number>`.
+- `npm test` runs the unit tests, and `npm run test:sandbox` the tests that start real sandboxes. Both fail on a skip that `test/skips.json` does not list for this OS.
+- One file: `node --test test/unit/keep.test.mjs`. One test: add `--test-name-pattern='<part of its name>'`.
+- `npm run check:limits` shows what this computer really enforces, with a control run for each check. `npm run check:limits -- memory` runs one group.
+- One sandbox test needs a Node inside the home folder, as from nvm. `SANDBOXING_TEST_NODE=<path to node>` can name one.
+- `node test/fixtures/fake-manager.mjs serve` shows the page with made-up data, without a sandbox.
 
-Each run is a separate `runner.mjs` process that takes on the limits and then starts MXC, so the limits never apply to the app itself. Linux wraps the runner in a systemd user scope, Windows puts it in a Job Object through `koffi`, and macOS adds a watcher thread. The watcher finds the run's processes by a random service name in their Seatbelt profile, because orphans can't be traced through parent processes.
+To try the app without touching your own `~/.sandboxing`, start it with `HOME` set to an empty folder.
 
-When application code lands, extend this section with its commands (including how to run a single test) and its architecture.
+## Architecture
+
+`docs/SPEC.md` holds the design with its reasons, and `src/contracts.mjs` the names and shapes that the modules share.
+
+```
+bin/sandboxing.mjs -> src/runs/manager.mjs -> src/runner/runner.mjs -> MXC -> the user's command
+        |                   |-- src/workspace   copy in, seal, diff, Keep, delete
+   src/server               |-- src/source      GitHub snapshot
+   (page and API)           |-- src/limits      start with limits, find and end a run
+                            `-- src/capabilities.mjs   self-test, labels, refusals
+```
+
+- **The runner is a separate process for each command** and takes on the limits before it starts MXC, so they never apply to the app. Linux uses a systemd user scope, Windows a Job Object through `koffi`, and macOS a watcher thread.
+- **A run is found again by its marker, never by a process ID.** The marker is saved before every start, also for unpacking and the self-test. Nothing in the workspace is read or deleted until `killRun` has confirmed that all processes ended.
+- **`src/engine/mxc.mjs` is the only file that knows MXC.** `policy.mjs` decides what each phase may read, write and reach.
+- **The blobs are the only truth after a run.** Sealing reads each file once into `blobs/`. The page, the diffs and Keep never read the workspace again.
+- **Text from a project, a program or the engine is hostile.** It goes through `src/text.mjs` before it is shown, and the page uses only `textContent`.
+- **Deleting goes through `removeRun` and `removeCopies`** in `src/workspace/state-root.mjs`. Do not use `fs.rm` on a run: it can be led outside by a swapped folder.
+
+A folder on Linux can look changed from inside the sandbox without being changed, because bubblewrap shows a throwaway copy. Tests judge by the real disk.
