@@ -675,7 +675,8 @@ describe('the run manager', { concurrency: true }, () => {
         assert.deepEqual(await manager.keep(id, { sealId, changes: [] }), { written: ['a.txt', 'new.txt'], conflicts: [] });
         assert.equal(manager.state().run.journal, undefined);
       } else {
-        fs.rmSync(paths.journal); // what the page suggests when it can never be read again
+        assert.match(manager.state().run.problem, /replace it with an empty file of the same name/);
+        fs.writeFileSync(paths.journal, ''); // what the page suggests when it can never be read again
         await assert.rejects(manager.keep(id, { sealId, changes: [] }), AppError);
         assert.deepEqual([stateOf(manager), manager.state().run.journal], ['keeping', 'damaged']);
         await manager.endKeep(id);
@@ -684,6 +685,27 @@ describe('the run manager', { concurrency: true }, () => {
       assert.equal(fs.readFileSync(original, 'utf8'), 'one\n');
       assert.deepEqual(manager.state().backups.map(({ folder }) => folder), [paths.backup]);
     }
+  });
+
+  test('the advice for an unreadable journal never makes the app say that nothing was written', async (t) => {
+    // Only a new file was chosen, so there is no saved original that tells of a lost journal.
+    const env = await setUp(t);
+    const { id, sealId, paths } = await interruptKeep(env, 'placed', [2]);
+    assert.deepEqual([fs.existsSync(path.join(env.project, 'new.txt')), fs.readdirSync(paths.backup)], [true, []]);
+    fs.writeFileSync(paths.journal, '');
+    const { manager } = await env.open();
+    assert.deepEqual([stateOf(manager), manager.state().run.journal], ['keeping', 'damaged']);
+    await assert.rejects(manager.keep(id, { sealId, changes: [] }), AppError);
+    const { conflicts } = await manager.endKeep(id);
+    assert.equal(conflicts.length, 1);
+    assert.deepEqual([stateOf(manager), manager.state().run.journal], ['done', 'damaged']);
+  });
+
+  test('files that could not be reviewed are counted', { skip: process.platform === 'win32' && 'needs POSIX permissions' }, async (t) => {
+    const env = await setUp(t);
+    const { run } = await review(env, { programs: [({ work }) => { edit({ work }); fs.writeFileSync(path.join(work, 'locked.txt'), 'x'); fs.chmodSync(path.join(work, 'locked.txt'), 0); }] });
+    assert.equal(run.notReviewed, 1);
+    assert.ok(run.skipped.some(({ path: name, reason }) => name === 'locked.txt' && /could not be reviewed/.test(reason)));
   });
 
   test('a journal that is whole again since the page looked is finished, not closed', async (t) => {

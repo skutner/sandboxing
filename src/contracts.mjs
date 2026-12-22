@@ -288,6 +288,7 @@ export const FILE_CAPS = Object.freeze({ entries: 250000, bytes: 10 * 1024 ** 3,
  * @property {RunRequest} request
  * @property {number} startedAt
  * @property {Skipped[]} skipped
+ * @property {number} [notReviewed] how many files of the copy could not be read after the run, also in `skipped`
  * @property {string[]} heldBack
  * @property {string} [sealId]
  * @property {Record<string, number>} [counts] changes by kind

@@ -352,7 +352,7 @@ test('Keep: written and deleted files are listed apart, with the place of the or
   assert.deepEqual(shown['Deleted from your folder (1)'], ['docs/old.md']);
   assert.equal(shown['Written to your folder (4)'].includes('docs/old.md'), false);
   assert.equal(page.shows('result-backup'), true);
-  assert.match(page.text('result-backup'), /replaced or deleted stay here for 7 days: .*backup$/);
+  assert.match(page.text('result-backup'), /^The originals that the app saved before it changed files stay here for 7 days: .*backup$/);
 });
 
 test('Keep: the page says how many changes are not ticked and that they are deleted, before and after', async (t) => {
@@ -370,6 +370,18 @@ test('Keep: the page says how many changes are not ticked and that they are dele
   page.$('keep').click();
   await page.until(() => page.view() === 'result');
   assert.equal(page.text('result-rest'), '12 changes were not ticked. They are deleted with the copy.');
+});
+
+test('Keep: files that could not be reviewed are named as deleted too, before and after', async (t) => {
+  const { page } = await open(t, { change: (fake) => {
+    const { state } = fake;
+    fake.state = () => { const now = state(); if (now.run?.sealId) now.run.notReviewed = 1; return now; };
+  } });
+  await runToReview(page);
+  assert.match(page.text('keep-rest'), /1 file could not be reviewed\. It is deleted with the copy too\.$/);
+  page.$('keep').click();
+  await page.until(() => page.view() === 'result');
+  assert.match(page.text('result-rest'), /1 file could not be reviewed\. It is deleted with the copy too\.$/);
 });
 
 test('Keep: changes that this page has not loaded count as not ticked too', async (t) => {

@@ -2,6 +2,9 @@
   "darwin": {
     "test/unit/engine.test.mjs": [
       "Windows: a command of several lines is refused, because only the first would run"
+    ],
+    "test/sandbox/tools.test.mjs": [
+      "Windows: the added start of the command does not change what the command means"
     ]
   },
   "linux": {
@@ -36,6 +39,9 @@
     ],
     "test/unit/manager.test.mjs": [
       "the same on a disk that is really nearly full"
+    ],
+    "test/sandbox/tools.test.mjs": [
+      "Windows: the added start of the command does not change what the command means"
     ]
   },
   "win32": {
@@ -189,7 +195,8 @@
       "a crash before each step of closing a run never loses the original: an empty object",
       "a crash before each step of closing a run never loses the original: the text null",
       "a crash before each step of closing a run never loses the original: missing",
-      "a crash before each step of closing a run never loses the original: a missing stored copy"
+      "a crash before each step of closing a run never loses the original: a missing stored copy",
+      "files that could not be reviewed are counted"
     ],
     "test/sandbox/swap.test.mjs": [
       "the program cannot replace them, and could if the box were not locked"

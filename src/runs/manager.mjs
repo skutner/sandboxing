@@ -207,13 +207,13 @@ export async function openManager({
   }
 
   function viewOf({ data, paths, keeping, unfinished, unknown }) {
-    const { id, state, ending, exitCode, request, startedAt, skipped, unread = [], heldBack, sealId, counts } = data;
+    const { id, state, ending, exitCode, request, startedAt, skipped, unread = [], notReviewed, heldBack, sealId, counts } = data;
     // Asked anew each time: the folder can come back, and then the Keep can be finished.
     const interrupted = state === 'keeping' && !keeping ? unfinished : undefined;
     const gone = interrupted?.destination !== undefined && isDestinationGone(interrupted);
     const hasBackup = state === 'done' ? data.hasBackup : (gone || interrupted?.problem !== undefined) && interrupted.hasBackup;
     return {
-      id, state, ending, exitCode, request, startedAt, skipped: [...skipped, ...unread], heldBack, sealId, counts, problem: interrupted?.problem ?? problemIn(data),
+      id, state, ending, exitCode, request, startedAt, skipped: [...skipped, ...unread], ...(notReviewed > 0 && { notReviewed }), heldBack, sealId, counts, problem: interrupted?.problem ?? problemIn(data),
       ...(hasBackup && { backupFolder: paths.backup }),
       ...((interrupted || state === 'done') && data.journal && { journal: data.journal }),
       ...(state === 'done' && data.hasCopy && { copyFolder: path.join(paths.sealed, 'work') }),
@@ -507,6 +507,7 @@ export async function openManager({
     await enter(run, 'review', {
       sealId,
       counts,
+      notReviewed: skipped.length,
       unread: shortList(skipped.map((entry) => ({ path: entry.path, reason: `After the run it could not be reviewed. ${visible(entry.reason)}` }))),
     });
   }
@@ -629,7 +630,7 @@ export async function openManager({
       ? `This folder can hold the only copy of files that it replaced or deleted: ${backup}. The app deletes it 7 days after this run is closed.`
       : `There are no saved originals in ${backup}.`;
     return error
-      ? `The app cannot read its notes about this, so it does not know which of the chosen files are in your folder. ${problemOf(error)} Make sure that you can read this file, then try again: ${journal}. If that is not possible, delete only this file, then try again. ${originals}`
+      ? `The app cannot read its notes about this, so it does not know which of the chosen files are in your folder. ${problemOf(error)} Make sure that you can read this file, then try again: ${journal}. If that is not possible, replace it with an empty file of the same name, then try again. ${originals}`
       : `The app's notes about this are damaged or missing, so it cannot finish, and it does not know which of the chosen files are in your folder. ${originals}`;
   }
 

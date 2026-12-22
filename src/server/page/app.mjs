@@ -289,7 +289,7 @@ export function openPage({ document, fetch, sessionStorage, navigator, scrollTo,
       show(id, there);
       $(id).replaceChildren(...(there ? [words, el('span', { className: 'path' }, folder)] : []));
     };
-    place('result-backup', 'The originals of the files that were replaced or deleted stay here for 7 days: ', state?.run?.backupFolder);
+    place('result-backup', 'The originals that the app saved before it changed files stay here for 7 days: ', state?.run?.backupFolder);
     place('result-copy', 'The copy of the project stays here for 7 days, with the files as the run left them: ', state?.run?.copyFolder);
     $('result-error').textContent = problem?.message ?? '';
     $('again').textContent = button;
@@ -316,6 +316,13 @@ export function openPage({ document, fetch, sessionStorage, navigator, scrollTo,
     return `${what} ${words(one)}`;
   }
 
+  /** Files that nobody could look at go with the copy as well. */
+  function notReviewedText(run) {
+    const count = run?.notReviewed ?? 0;
+    if (count === 0) return '';
+    return count === 1 ? '1 file could not be reviewed. It is deleted with the copy too.' : `${number(count)} files could not be reviewed. They are deleted with the copy too.`;
+  }
+
   function renderKept({ written, deleted, conflicts }) {
     ended = state.run?.id;
     if (state.run?.journal === 'damaged') { // another tab closed it
@@ -323,9 +330,9 @@ export function openPage({ document, fetch, sessionStorage, navigator, scrollTo,
       return;
     }
     const gone = new Set(deleted);
-    const rest = untickedText(state.run, countAll(state.run) - written.length - conflicts.length, (one) => (conflicts.length > 0
+    const rest = [untickedText(state.run, countAll(state.run) - written.length - conflicts.length, (one) => (conflicts.length > 0
       ? `${one ? 'was' : 'were'} not ticked, so ${one ? 'it was' : 'they were'} not kept.` // then the copy stays
-      : `${one ? 'was' : 'were'} not ticked. ${one ? 'It is' : 'They are'} deleted with the copy.`));
+      : `${one ? 'was' : 'were'} not ticked. ${one ? 'It is' : 'They are'} deleted with the copy.`)), conflicts.length > 0 ? '' : notReviewedText(state.run)].filter(Boolean).join(' ');
     const named = (paths) => paths.map((path) => ({ path }));
     const kept = named(written.filter((path) => !gone.has(path)));
     if (written.length === 0) {
@@ -380,8 +387,8 @@ export function openPage({ document, fetch, sessionStorage, navigator, scrollTo,
     for (const box of document.querySelectorAll('[data-backups]')) {
       box.hidden = latest.length === 0;
       box.replaceChildren(...(latest.length === 0 ? [] : [
-        el('h2', {}, 'Originals of files that you replaced or deleted'),
-        el('p', {}, 'The app saves the old files before it keeps changes. To get one back, copy it from the folder below. Each file is in a numbered folder of its own.'),
+        el('h2', {}, 'Originals that the app saved'),
+        el('p', {}, 'The app saves the old files before it keeps changes. To get one back, copy it from the folder below, but compare it with yours first, which can be newer. Each file is in a numbered folder of its own.'),
         list(latest),
         ...(older.length > 0 ? [el('details', {}, el('summary', {}, `Show ${number(older.length)} more`), list(older))] : []),
       ]));
@@ -877,7 +884,7 @@ export function openPage({ document, fetch, sessionStorage, navigator, scrollTo,
 
     const left = [...run.heldBack.map((path) => ({ path, reason: 'Git history, or probably a secret.' })), ...run.skipped];
     show('left-out', left.length > 0);
-    $('left-out').querySelector('summary').textContent = `Left out of the copy (${number(left.length)})`;
+    $('left-out').querySelector('summary').textContent = `${run.notReviewed ? 'Left out of the copy, or not reviewed' : 'Left out of the copy'} (${number(left.length)})`;
     $('left-out').querySelector('ul').replaceChildren(...left.map(({ path, reason }) => el('li', {}, el('span', { className: 'path' }, path), ` – ${reason}`)));
     if (output?.id !== run.id) resetOutput(run.id);
     if (output.after === 0) follow(run.id);
@@ -1007,9 +1014,9 @@ export function openPage({ document, fetch, sessionStorage, navigator, scrollTo,
   function countTicked() {
     const count = review.ticked.size;
     $('keep-count').textContent = count === 0 ? 'No files are ticked.' : `${number(count)} ${count === 1 ? 'file is' : 'files are'} ticked.`;
-    const rest = count === 0 ? '' : untickedText(state.run, countAll(state.run) - count, (one) => (one
+    const rest = count === 0 ? '' : [untickedText(state.run, countAll(state.run) - count, (one) => (one
       ? 'is not ticked. It is deleted with the copy once the ticked files are kept.'
-      : 'are not ticked. They are deleted with the copy once the ticked files are kept.'));
+      : 'are not ticked. They are deleted with the copy once the ticked files are kept.')), notReviewedText(state.run)].filter(Boolean).join(' ');
     $('keep-rest').textContent = rest;
     show('keep-rest', rest !== '');
   }

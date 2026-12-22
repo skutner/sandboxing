@@ -42,6 +42,19 @@ describe('ordinary tools', { concurrency: true, timeout: 90000 }, () => {
     assert.equal((await inSandbox(place, `${node} -e "process.exit(5)"`)).exitCode, 5);
   });
 
+  test('Windows: the added start of the command does not change what the command means', { skip: !windows && 'Windows only' }, async () => {
+    const said = async (command) => {
+      const { stdout, exitCode } = await inSandbox(place, command);
+      return [stdout.replaceAll('\r', '').trim().split('\n').map((line) => line.trim()), exitCode];
+    };
+    assert.deepEqual(await said('echo one& echo two'), [['one', 'two'], 0]);
+    assert.deepEqual(await said('echo 100% (sure)'), [['100% (sure)'], 0]);
+    assert.deepEqual(await said('(echo a& echo b) & echo "c & d"'), [['a', 'b', '"c & d"'], 0]);
+    assert.deepEqual(await said('if 1==2 (echo wrong) else (echo right)'), [['right'], 0]);
+    assert.deepEqual(await said('echo first&& exit 3'), [['first'], 3]);
+    assert.equal((await inSandbox(place, `${node} -e "process.exit(4)" || exit 6`)).exitCode, 6);
+  });
+
   test('npm runs a script', { skip: !computerFacts().npm && 'npm is not installed' }, () => works({
     'package.json': JSON.stringify({ name: 'p', version: '1.0.0', scripts: { hello: 'node hello.js' } }), 'hello.js': "console.log('hello from npm');",
   }, 'npm run -s hello', /^hello from npm$/));
