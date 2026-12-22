@@ -290,6 +290,7 @@ export const FILE_CAPS = Object.freeze({ entries: 250000, bytes: 10 * 1024 ** 3,
  * @property {string} [sealId]
  * @property {Record<string, number>} [counts] changes by kind
  * @property {string} [problem] what went wrong, for `failed` and `stuck`
+ * @property {string} [backupFolder] after a Keep: where the replaced and deleted originals are for 7 days
  *
  * @typedef {object} RunManager every method throws AppError
  * @property {() => { capabilities: Capabilities, ranges: object, defaults: Limits, run: RunView | null }} state

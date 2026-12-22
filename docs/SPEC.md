@@ -295,7 +295,7 @@ P1 starts after the coordinator hands over `prototypes/limits` and the workflow.
 | `POST /api/runs/:id/stop`, `/discard` | 202; safe to repeat |
 | `GET /api/runs/:id/events?after=N` | streamed JSON lines, read with `fetch` |
 | `GET /api/runs/:id/changes?cursor=`, `/changes/:n` | pages of changes; one diff |
-| `POST /api/runs/:id/keep { sealId, changes[], destination? }` | 200; 409 with conflicts, nothing written. `changes` holds numbers and `[from, to]` pairs, so that a large project fits in the body |
+| `POST /api/runs/:id/keep { sealId, changes[], destination? }` | 200 with `written` and `conflicts`, which can both hold files when something changed during Keep; 409 with conflicts only when nothing was written. `changes` holds numbers and `[from, to]` pairs, so that a large project fits in the body |
 
 Errors: `{ error: { code, message } }`, already passed through `visible()`.
 
