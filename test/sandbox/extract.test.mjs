@@ -91,7 +91,14 @@ async function extract(makeEntries) {
     const [stdout, stderr, { exitCode, timedOut }] = await Promise.all([text(run.stdout), text(run.stderr), run.wait()]);
     assert.equal(timedOut, false);
     assert.match(stdout, /^\{.*\}\r?\n$/, `one line of JSON; stderr: ${stderr}`);
-    assert.deepEqual(readTree(place, 'work'), before_, 'nothing outside work changed');
+    const after_ = readTree(place, 'work');
+    if (process.platform === 'win32') {
+      // The adapter creates the sandbox's own temporary folder there. It has to stay empty.
+      for (const [name, content] of Object.entries(after_)) {
+        if (/^home\/Packages(\/sandbox\.\{[0-9a-f-]+\}(\/AC(\/Temp)?)?)?$/.test(name) && content === 'folder') delete after_[name];
+      }
+    }
+    assert.deepEqual(after_, before_, 'nothing outside work changed');
     return { exitCode, result: JSON.parse(stdout), tree: readTree(work) };
   } finally {
     run.close();
