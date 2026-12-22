@@ -3,7 +3,8 @@
 
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { applyInRunner } from '../../src/limits/linux.mjs';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { applyInRunner, stopScope } from '../../src/limits/linux.mjs';
 
 const SCOPE = 'sandboxing-test';
 const ALL = {
@@ -30,4 +31,14 @@ test('Linux: what a computer does not measure is left out, never shown as 0', ()
   assert.deepEqual(without('pids').current(), { memoryMb: 100 });
   assert.deepEqual(without('pids').usage(), { stoppedFor: null, peakMemoryMb: 200 });
   assert.deepEqual(without('').current(), {});
+});
+
+test('Linux: a systemd that never answers does not stretch the time in which a run is ended', async () => {
+  const scope = `sandboxing-${'0'.repeat(8)}-0000-0000-0000-${'0'.repeat(12)}`;
+  const asked = [];
+  const systemd = async (question) => { asked.push(question); await sleep(700); return { ok: false, stdout: '', timedOut: true }; };
+  const began = performance.now();
+  assert.equal(await stopScope(scope, { lookForMs: 0, limitMs: 2000, systemd }), false);
+  assert.deepEqual(asked, ['show', 'kill', 'show', 'kill']);
+  assert.ok(performance.now() - began < 5000);
 });

@@ -26,8 +26,9 @@ const readRaw = (file) => {
 };
 const readText = (file) => readRaw(file)?.trim();
 
+const ANSWER_MS = 3000;
 const systemctl = (...args) => new Promise((resolve) => {
-  execFile('/usr/bin/systemctl', ['--user', ...args], { timeout: 3000 }, (error, stdout) => resolve({ ok: !error, stdout }));
+  execFile('/usr/bin/systemctl', ['--user', ...args], { timeout: ANSWER_MS }, (error, stdout) => resolve({ ok: !error, stdout, timedOut: error?.killed === true }));
 });
 
 // ---------------------------------------------------------------------------
@@ -91,8 +92,8 @@ export async function availableControllers() {
 }
 
 /** True only when systemd says that the scope is gone or holds no process. */
-async function isEmpty(unit) {
-  const { ok, stdout } = await systemctl('show', '--property=LoadState,ActiveState,ControlGroup', unit);
+async function isEmpty(unit, ask) {
+  const { ok, stdout } = await ask('show', '--property=LoadState,ActiveState,ControlGroup', unit);
   if (!ok) return false;
   const state = Object.fromEntries(stdout.trim().split('\n').map((line) => [line.slice(0, line.indexOf('=')), line.slice(line.indexOf('=') + 1)]));
   if (state.LoadState === 'not-found') return true;
@@ -102,20 +103,27 @@ async function isEmpty(unit) {
 }
 
 /** Ends the scope. True only after it was seen empty at least twice, `lookForMs` apart. */
-export async function stopScope(scope, { lookForMs, limitMs }) {
+export async function stopScope(scope, { lookForMs, limitMs, systemd = systemctl }) {
   if (!/^sandboxing-[0-9a-f-]{36}$/.test(scope ?? '')) return false;
   const unit = `${scope}.scope`;
   const awake = startAwakeClock();
+  let waited = 0; // for answers that never came
+  const ask = async (...args) => {
+    const answer = await systemd(...args);
+    if (answer.timedOut) waited += ANSWER_MS;
+    return answer;
+  };
   let quietSince;
   for (;;) {
-    const empty = await isEmpty(unit);
-    const now = awake();
+    const empty = await isEmpty(unit, ask);
+    const now = awake(waited);
+    waited = 0;
     if (empty) {
       quietSince ??= now;
       if (now - quietSince >= lookForMs) return true;
     } else {
       quietSince = undefined;
-      await systemctl('kill', '--kill-whom=all', '--signal=SIGKILL', unit);
+      await ask('kill', '--kill-whom=all', '--signal=SIGKILL', unit);
     }
     if (now >= limitMs) return false;
     await sleep(50);
