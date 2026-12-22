@@ -11,6 +11,8 @@ const EXTENDED_LIMITS = 9;
 const CPU_RATE = 15;
 
 const LIMIT_ACTIVE_PROCESS = 0x8;
+const MEMORY_USAGE = 28;
+
 const LIMIT_JOB_MEMORY = 0x200;
 const LIMIT_KILL_ON_JOB_CLOSE = 0x2000;
 const CPU_ENABLE = 0x1;
@@ -125,6 +127,14 @@ export function applyInRunner(name, { memoryMb, cpuPercent, maxProcesses }) {
       // It counts a refused process only in some cases, so a run can hit that limit and still end as `exited`.
       const stoppedFor = memoryMb && peakBytes >= memoryMb * 1048576 ? 'memory' : refused > 0 ? 'processes' : null;
       return { stoppedFor, peakMemoryMb: Math.round(peakBytes / 1048576), processesEver: ever };
+    },
+    current() {
+      // Not every Windows version answers this question, and the number is only shown.
+      let memoryMb;
+      try {
+        memoryMb = Math.round(Number(query(job, MEMORY_USAGE, 16).readBigUInt64LE(0)) / 1048576);
+      } catch { /* the page shows no number */ }
+      return { memoryMb, processes: accounting(job).now };
     },
     async finish() { return this.usage(); },
   };

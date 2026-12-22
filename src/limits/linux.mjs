@@ -70,6 +70,7 @@ export function applyInRunner(scope) {
       const stoppedFor = count('memory.events', 'oom_kill') > 0 ? 'memory' : count('pids.events', 'max') > 0 ? 'processes' : null;
       return { stoppedFor, peakMemoryMb: Math.round(Number(read('memory.peak') ?? 0) / 1048576), peakProcesses: Number(read('pids.peak') ?? 0) || undefined };
     },
+    current: () => ({ memoryMb: Math.round(Number(read('memory.current')) / 1048576), processes: Number(read('pids.current')) }),
     async finish() { return this.usage(); },
   };
 }

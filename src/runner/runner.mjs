@@ -14,6 +14,7 @@ import { applyInRunner, confirmLimits, killRun, refFor, requireLimits } from '..
 import { decode, encode } from './protocol.mjs';
 
 const EXIT_MS = 4000;
+const USAGE_EVERY_MS = 1000;
 const MAX_CHUNK = 262144;
 
 let run;
@@ -53,6 +54,19 @@ async function forward(name, stream) {
   }
 }
 
+/** Tells the app once a second what the run uses. A failure here must not end the run. */
+function reportUsage(applied) {
+  let sending = false;
+  return setInterval(async () => {
+    if (sending) return; // the app is slow to read: skip, rather than pile up messages
+    sending = true;
+    try {
+      await send({ type: 'usage', ...applied.current() });
+    } catch { /* the number is only shown */ }
+    sending = false;
+  }, USAGE_EVERY_MS);
+}
+
 const describeError = (error) => (error instanceof EngineError
   ? { kind: error.kind, message: error.message }
   : { kind: 'failed', message: `The run could not be managed: ${error?.message ?? error}`.slice(0, 1000) });
@@ -60,6 +74,7 @@ const describeError = (error) => (error instanceof EngineError
 async function execute({ spec, limits }) {
   const ended = { type: 'ended', exitCode: null, timedOut: false, stoppedFor: null, usage: {}, warnings: [] };
   let applied;
+  let reporting;
   let startedAt = Infinity;
   try {
     marker = refFor(spec.marker).marker;
@@ -76,6 +91,7 @@ async function execute({ spec, limits }) {
       endCommand();
       throw new EngineError('refused', 'The command did not come under the limits, so it was stopped.');
     }
+    reporting = reportUsage(applied);
     const output = Promise.all([forward('stdout', run.stdout), forward('stderr', run.stderr)]);
     output.catch(() => {});
     const result = await Promise.race([run.wait(), applied.failed]);
@@ -90,6 +106,7 @@ async function execute({ spec, limits }) {
     // The engine reports an error when it cannot confirm the end after the time was over.
     ended.timedOut = performance.now() - startedAt >= spec.timeoutMs;
   }
+  clearInterval(reporting);
   try {
     run?.close();
   } catch { /* the app ends whatever is left */ }

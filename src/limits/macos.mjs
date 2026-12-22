@@ -158,9 +158,12 @@ export function startWatcher(marker, limits) {
   failed.catch(() => {}); // `ready` and `finish` report it too
   const message = () => new Promise((resolve) => worker.once('message', resolve));
   const ready = Promise.race([message(), failed]);
+  let shared; // [stop, memory in MB, processes]
+  ready.then((buffer) => { shared = new Int32Array(buffer); }, () => {});
   return {
     ready: ready.then(() => {}),
     failed,
+    current: () => (shared ? { memoryMb: Atomics.load(shared, 1), processes: Atomics.load(shared, 2) } : {}),
     async finish() {
       const flag = new Int32Array(await ready);
       const summary = message();
@@ -174,7 +177,7 @@ export function startWatcher(marker, limits) {
 
 function watch({ marker, limits }) {
   const table = openProcessTable(marker);
-  const stopFlag = new SharedArrayBuffer(4);
+  const stopFlag = new SharedArrayBuffer(12);
   const flag = new Int32Array(stopFlag);
   const intervalMs = 4;
   const windowMs = 100;
@@ -204,6 +207,8 @@ function watch({ marker, limits }) {
     summary.peakMemoryMb = Math.max(summary.peakMemoryMb, Math.round(bytes / 1048576));
     summary.peakProcesses = Math.max(summary.peakProcesses, members.length);
     summary.looks += 1;
+    Atomics.store(flag, 1, Math.round(bytes / 1048576));
+    Atomics.store(flag, 2, members.length);
 
     if (limits.memoryMb && bytes > limits.memoryMb * 1048576) summary.stoppedFor ??= 'memory';
     if (limits.maxProcesses && members.length > limits.maxProcesses) summary.stoppedFor ??= 'processes';

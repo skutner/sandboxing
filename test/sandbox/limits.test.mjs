@@ -38,8 +38,9 @@ describe('limits', { concurrency: true }, () => {
       spec: { ...grantsFor({ phase: 'run', stateRoot: place.root, paths }, computer), command: command ?? `"${computer.node}" program.cjs`, timeoutMs },
       limits: { ...ENOUGH, ...limits },
     };
-    const run = startRunner({ ...options, onOutput: (stream, data) => output[stream].push(data) });
-    return { ...run, ref, paths, options, text: (stream = 'stdout') => Buffer.concat(output[stream]).toString() };
+    const seen = [];
+    const run = startRunner({ ...options, onOutput: (stream, data) => output[stream].push(data), onUsage: (now) => seen.push(now) });
+    return { ...run, seen, ref, paths, options, text: (stream = 'stdout') => Buffer.concat(output[stream]).toString() };
   }
 
   const beats = (paths) => fs.statSync(path.join(paths.work, 'heartbeat'), { throwIfNoEntry: false })?.size ?? 0;
@@ -61,6 +62,16 @@ describe('limits', { concurrency: true }, () => {
     assert.deepEqual({ ending, exitCode, confirmed }, { ending: 'exited', exitCode: 3, confirmed: true });
     assert.deepEqual([run.text().trim(), run.text('stderr').trim()], ['out', 'err']);
     for (const name of ['memoryMb', 'cpuPercent', 'maxProcesses']) assert.equal(Math.round(applied[name]), ENOUGH[name], name);
+  });
+
+  test('current memory and processes are reported while the command runs', async () => {
+    const run = begin({ program: "const held = Buffer.alloc(200 << 20, 1); setTimeout(() => console.log(held.length), 3500);" });
+    const { ending } = await run.done;
+    assert.equal(ending, 'exited');
+    assert.ok(run.seen.length >= 2, JSON.stringify(run.seen));
+    const { memoryMb, processes } = run.seen.at(-1);
+    assert.ok(memoryMb >= 200 && memoryMb < 512, JSON.stringify(run.seen));
+    assert.ok(processes >= 1 && processes < 64, JSON.stringify(run.seen));
   });
 
   test('memory', async () => {

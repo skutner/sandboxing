@@ -228,6 +228,7 @@ export const MAX_MESSAGE_BYTES = 1048576;
  * @typedef {{ type: 'start', spec: EngineSpec, limits: Limits } | { type: 'stop' }} ToRunner
  * @typedef {{ type: 'ready', limits: Record<string, unknown> }
  *   | { type: 'output', stream: 'stdout' | 'stderr', base64: string }
+ *   | { type: 'usage', memoryMb?: number, processes?: number } once a second while the command runs
  *   | { type: 'ended', exitCode: number | null, timedOut: boolean, stoppedFor: 'memory' | 'processes' | null,
  *       usage: Record<string, unknown>, warnings: string[], error?: { kind: string, message: string } }} FromRunner
  */

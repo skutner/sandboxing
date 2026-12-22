@@ -247,6 +247,7 @@ export async function openManager({
         spec: { ...grants, command, timeoutMs: limits.timeSeconds * 1000 },
         limits: applicableLimits(limits, capabilities),
         onOutput,
+        onUsage: (now) => { run.using = now; },
       });
     } catch (error) {
       forget(); // nothing was started
@@ -256,6 +257,7 @@ export async function openManager({
     run.runner = runner;
     const result = await runner.done;
     run.runner = undefined;
+    run.using = undefined;
     if (['refused', 'unavailable'].includes(result.error?.kind)) data.phase = phaseBefore; // the engine did not let it start
     if (phase !== 'extract') Object.assign(data, { ending: result.ending, exitCode: result.exitCode ?? undefined });
     if (result.confirmed) forget(); // otherwise finish() tries again
@@ -330,7 +332,7 @@ export async function openManager({
 
   async function startWatch(run, limitMb) {
     run.watch = watchDisk({ paths: run.paths, limitMb, onExceeded: ({ reason }) => ask(run, 'disk', DISK_PROBLEMS[reason]) });
-    run.usageTimer = setInterval(() => run.log.add({ type: 'usage', diskMb: Math.round(run.watch.usedMb()) }), USAGE_EVERY_MS);
+    run.usageTimer = setInterval(() => run.log.add({ type: 'usage', ...run.using, diskMb: Math.round(run.watch.usedMb()) }), USAGE_EVERY_MS);
     await run.watch.ready;
   }
 

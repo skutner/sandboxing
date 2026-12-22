@@ -100,7 +100,7 @@ export async function applyInRunner(marker, limits) {
   const watcher = (await import('./macos.mjs')).startWatcher(marker, limits);
   await watcher.ready;
   const { memoryMb, cpuPercent, maxProcesses } = limits;
-  return { readBack: () => ({ memoryMb, cpuPercent, maxProcesses }), includes: () => true, failed: watcher.failed, finish: watcher.finish };
+  return { readBack: () => ({ memoryMb, cpuPercent, maxProcesses }), includes: () => true, failed: watcher.failed, current: watcher.current, finish: watcher.finish };
 }
 
 /**
@@ -125,13 +125,13 @@ export async function killRun(ref, { lost = true } = {}) {
  * Starts one sandboxed command in its own runner. `done` never rejects.
  * @param {{ ref: import('../contracts.mjs').RunRef, spec: Omit<import('../contracts.mjs').EngineSpec, 'marker'>,
  *   limits: Partial<import('../contracts.mjs').Limits>, onOutput?: (stream: 'stdout' | 'stderr', data: Buffer) => void,
- *   addedEnv?: Record<string, string> }} options `addedEnv` lets the self-test plant a marker variable
+ *   onUsage?: (now: { memoryMb?: number, processes?: number }) => void, addedEnv?: Record<string, string> }} options `addedEnv` lets the self-test plant a marker variable
  * @returns {{ pid: number | undefined, ready: Promise<object | null>, stop: (why?: 'stopped' | 'disk' | 'time' | 'interrupted') => void,
  *   done: Promise<{ ending: string, exitCode: number | null, usage: object, warnings: string[],
  *     error?: { kind: string, message: string }, confirmed: boolean, log: string }> }}
  *   `confirmed` false means that processes may be left: call killRun again before touching the files.
  */
-export function startRunner({ ref, spec, limits, onOutput = () => {}, addedEnv = {} }) {
+export function startRunner({ ref, spec, limits, onOutput = () => {}, onUsage = () => {}, addedEnv = {} }) {
   const { file, args, env } = launchCommand(ref, limits, { network: spec.network === 'on' });
   const first = encode({ type: 'start', spec: { ...spec, marker: ref.marker }, limits });
   const child = spawn(file, args, {
@@ -169,6 +169,7 @@ export function startRunner({ ref, spec, limits, onOutput = () => {}, addedEnv =
     for await (const message of decode(child.stdout)) {
       if (message.type === 'ready') ready.resolve(message.limits);
       else if (message.type === 'output') onOutput(message.stream === 'stderr' ? 'stderr' : 'stdout', Buffer.from(message.base64, 'base64'));
+      else if (message.type === 'usage') onUsage({ memoryMb: message.memoryMb, processes: message.processes });
       else if (message.type === 'ended') ended = message;
     }
   };

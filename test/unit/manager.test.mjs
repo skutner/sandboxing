@@ -38,7 +38,7 @@ function fakeEngine(programs, { confirm = () => true } = {}) {
     starts,
     kills,
     newRef,
-    startRunner({ ref, spec, limits, onOutput }) {
+    startRunner({ ref, spec, limits, onOutput, onUsage }) {
       const runFolder = path.resolve(spec.cwd, '..', '..');
       const record = JSON.parse(fs.readFileSync(path.join(runFolder, 'run.json'), 'utf8'));
       const boxMode = fs.statSync(path.join(runFolder, 'box')).mode & 0o777;
@@ -49,7 +49,7 @@ function fakeEngine(programs, { confirm = () => true } = {}) {
       let asked;
       const work = async () => {
         await null; // like a real program, it does nothing before startRunner returned
-        const result = await program({ spec, work: spec.cwd, print: (text, stream = 'stdout') => onOutput(stream, Buffer.from(text)), stopped: stopped.promise });
+        const result = await program({ spec, work: spec.cwd, use: onUsage, print: (text, stream = 'stdout') => onOutput(stream, Buffer.from(text)), stopped: stopped.promise });
         return { ending: asked ?? 'exited', exitCode: 0, usage: {}, warnings: [], confirmed: confirm(ref), log: '', ...result };
       };
       return { pid: 1, ready: Promise.resolve({}), stop(why) { asked ??= why; stopped.resolve(why); }, done: work() };
@@ -461,6 +461,19 @@ describe('the run manager', { concurrency: true }, () => {
     assert.deepEqual({ state, ending, problem }, { state: 'review', ending: 'disk', problem: 'This computer has less than 1 GB of free disk space.' });
     assert.deepEqual(watches.map(({ limitMb, stopped }) => ({ limitMb, stopped })), [{ limitMb: LIMITS.diskMb, stopped: true }]);
     assert.ok(events.some((event) => event.type === 'usage' && event.diskMb === 42));
+  });
+
+  test('memory and processes are shown while the program runs', { timeout: 20000 }, async (t) => {
+    const env = await setUp(t);
+    const { manager } = await env.open({ programs: [async ({ use }) => { use({ memoryMb: 77, processes: 3 }); await sleep(2600); }] });
+    const { id } = await manager.start(env.request());
+    // Listens during the run, as the page does: afterwards only the latest numbers are kept.
+    const during = [];
+    for await (const event of manager.events(id, 0, AbortSignal.timeout(15000))) {
+      if (event.state === 'sealing') break;
+      if (event.type === 'usage') during.push(event);
+    }
+    assert.ok(during.some(({ memoryMb, processes }) => memoryMb === 77 && processes === 3), JSON.stringify(during));
   });
 
   test('a limit that is out of range, a bad command and a bad folder start nothing', async (t) => {
