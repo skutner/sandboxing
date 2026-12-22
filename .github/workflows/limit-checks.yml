@@ -1,0 +1,79 @@
+name: Limit checks
+
+on:
+  push:
+    paths:
+      - ".github/workflows/limit-checks.yml"
+      - "prototypes/**"
+      - "package-lock.json"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-26.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - run: npm ci --no-audit --no-fund
+      - name: Install bubblewrap
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq bubblewrap && dpkg -s bubblewrap | grep '^Version'
+      - name: Does bubblewrap work without extra setup?
+        run: |
+          if bwrap --unshare-all --ro-bind / / true; then
+            echo "BWRAP_WORKS=yes" >> "$GITHUB_ENV"
+            echo "bubblewrap works without extra setup" | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "bubblewrap is blocked until an administrator allows it" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+          ls /etc/apparmor.d | grep -i bwrap || echo "no AppArmor profile for bwrap"
+      - name: Allow bubblewrap to create user namespaces
+        if: env.BWRAP_WORKS != 'yes'
+        run: |
+          sudo tee /etc/apparmor.d/bwrap > /dev/null <<'PROFILE'
+          abi <abi/4.0>,
+          include <tunables/global>
+          profile bwrap /usr/bin/bwrap flags=(unconfined) {
+            userns,
+            include if exists <local/bwrap>
+          }
+          PROFILE
+          sudo apparmor_parser -r /etc/apparmor.d/bwrap
+          bwrap --unshare-all --ro-bind / / true
+      - name: Start a systemd user session, as a desktop login would
+        run: |
+          sudo loginctl enable-linger "$USER"
+          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
+          echo "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus" >> "$GITHUB_ENV"
+          for _ in $(seq 20); do [ -S "/run/user/$(id -u)/bus" ] && break; sleep 0.5; done
+          echo "Controllers handed to the user: $(cat "/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/cgroup.controllers")" | tee -a "$GITHUB_STEP_SUMMARY"
+      - run: npm run check:limits
+
+  windows:
+    runs-on: windows-11-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - run: npm ci --no-audit --no-fund
+      - name: Windows version and account
+        run: |
+          $v = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+          $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole('Administrators')
+          "Windows $($v.EditionID) $($v.DisplayVersion), build $($v.CurrentBuild).$($v.UBR), administrator: $admin" | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
+      - run: npm run check:limits
