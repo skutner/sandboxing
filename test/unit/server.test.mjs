@@ -484,6 +484,51 @@ test('a partly completed Keep is a success with both lists; only a Keep that wro
   }
 });
 
+test('a Keep that wrote nothing is a conflict only when the run is back in the review', async () => {
+  // After a crash the app can have changed a file that the user then edited: nothing is written now,
+  // but the folder is not as it was, and the run is over.
+  const manager = createFakeManager();
+  const { keep } = manager;
+  manager.keep = async (...args) => ({ ...await keep(...args), written: [], conflicts: [{ path: 'a', reason: 'x' }] });
+  const target = await open({ manager });
+  try {
+    const response = await (await review(target)).keep([1]);
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { written: [], deleted: [], conflicts: [{ path: 'a', reason: 'x' }] });
+  } finally {
+    await target.server.close();
+  }
+});
+
+test('collecting again and ending a Keep reach the manager, and refusals keep their code', async () => {
+  const target = await open({ manager: createFakeManager({ run: { state: 'keeping', sealId: 'a', destinationGone: '/gone' } }) });
+  try {
+    const { run: { id } } = await (await target.get('api/state')).json();
+    assert.equal((await errorOf(await target.post(`api/runs/${id}/collect`))).code, 'busy');
+    for (const name of ['collect', 'end']) {
+      assert.equal((await target.post(`api/runs/${id}/${name}`, { extra: 1 })).status, 400);
+      assert.equal((await target.post(`api/runs/ffffffffffffffff/${name}`)).status, 404);
+      assert.equal((await target.get(`api/runs/${id}/${name}`)).status, 404, 'looking never does anything');
+    }
+    const response = await target.post(`api/runs/${id}/end`);
+    assert.equal(response.status, 200);
+    const { written, conflicts } = await response.json();
+    assert.deepEqual([written, conflicts], [['src/index.js'], [{ path: 'invoice\\u{202E}fdp.exe', reason: 'It was not written.' }]]);
+    const { keeps } = await (await target.get('api/state')).json();
+    assert.deepEqual(keeps, { atWork: false, done: true });
+  } finally {
+    await target.server.close();
+  }
+});
+
+test('a port that is in use is named in plain words', async () => {
+  await assert.rejects(startServer({ manager: createFakeManager(), port: app.port, print: () => {} }), (error) => {
+    assert.ok(error instanceof AppError);
+    assert.match(error.message, new RegExp(`^Another program already uses port ${app.port}\\. Choose another one with --port`));
+    return true;
+  });
+});
+
 test('names that Keep returns are cleaned', async () => {
   const manager = createFakeManager();
   const { keep } = manager;
@@ -606,13 +651,15 @@ test('hostile names, output and messages leave every call as inert text', async 
 });
 
 test('what the state says about this computer and the run is cleaned; setup commands keep their lines', async () => {
-  const manager = createFakeManager({ run: { state: 'failed', problem: `x${HOSTILE.direction}`, heldBack: [HOSTILE.twoLines], skipped: [{ path: HOSTILE.title, reason: 'a\u200b' }] } });
+  const backups = [{ folder: `/x/${HOSTILE.direction}`, project: `/${HOSTILE.title}`, deletedAt: 5 }];
+  const manager = createFakeManager({ backups, run: { state: 'failed', problem: `x${HOSTILE.direction}`, heldBack: [HOSTILE.twoLines], skipped: [{ path: HOSTILE.title, reason: 'a\u200b' }] } });
   const { capabilities } = manager.state();
   capabilities.tools = [{ path: '/opt/\x1b]0;x\x07\u202E', reason: 'x' }];
   capabilities.setup = [{ title: 'x', commands: ['one\ntwo\u200b'], undo: [] }];
   const target = await open({ manager });
   try {
-    const { capabilities: shown, run } = await (await target.get('api/state')).json();
+    const { capabilities: shown, run, backups: listed } = await (await target.get('api/state')).json();
+    assert.deepEqual(listed, [{ folder: '/x/invoice\\u{202E}fdp.exe', project: '/notes.txt', deletedAt: 5 }]);
     assert.equal(shown.tools[0].path, '/opt/\\u{202E}');
     assert.deepEqual(shown.setup[0].commands, ['one\ntwo\\u{200B}']);
     assert.deepEqual([run.problem, run.heldBack, run.skipped], ['xinvoice\\u{202E}fdp.exe', ['safe.txt\\u{A}deleted: nothing.txt'], [{ path: 'notes.txt', reason: 'a\\u{200B}' }]]);

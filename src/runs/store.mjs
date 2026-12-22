@@ -59,8 +59,9 @@ const VERSION = 1;
 export const listRuns = (root) => fs.readdirSync(path.join(root, 'runs')).filter((name) => RUN_ID.test(name));
 
 /**
- * The saved record of a run, or null when it has none. Throws when the record is damaged: then
- * nobody knows which processes belong to the run.
+ * The saved record of a run, or null when it has none. Throws when nobody knows which processes
+ * belong to the run: an AppError when the record is damaged, and the error of the file system when
+ * it only could not be read, because then it may be fine.
  */
 export async function readRecord(paths) {
   const data = await readJson(paths.record);

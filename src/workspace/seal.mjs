@@ -35,9 +35,8 @@ async function moveAway(paths, identities) {
 }
 
 /**
- * Compares the sealed tree with the baseline. `unsure` holds the paths and sizes of the
- * changes that a diff may not be able to show; see flagHidden(). It leaves out all others, because comparing
- * every changed file of a large project would take minutes.
+ * Compares the sealed tree with the baseline. `unsure` holds the paths and sizes of the changes
+ * that a diff may not be able to show; see flagHidden(), which also limits how many are compared.
  */
 function compare(baseline, found, github) {
   const files = new Map(baseline.files.map((file) => [file.path, file]));
@@ -57,10 +56,13 @@ function compare(baseline, found, github) {
     if (wasLink && !github) Object.assign(change, { keepable: false, reason: `It replaced a link. ${LINKS_STAY}` });
     changes.push(change);
     if (kind === 'unchanged') continue;
-    // A diff always fits when both sides together have fewer bytes than it may have lines.
-    const mayBeCut = looksLikeSource(name) && (!text || size + (old?.size ?? 0) >= MAX_LINES);
-    // A new file that is flagged already needs no second look.
-    if (old ? !text || mayBeCut : mayBeCut && change.risks.length === 0) unsure.set(name, size + (old?.size ?? 0));
+    const source = looksLikeSource(name);
+    // Of the old side only the size is known here. If it is not text, there is nothing to compare with.
+    if (old) {
+      if (source || !text) unsure.set(name, size + old.size);
+    // A new file always fits when it has fewer bytes than a diff may have lines. One that is flagged
+    // already needs no second look.
+    } else if (source && (!text || size >= MAX_LINES) && change.risks.length === 0) unsure.set(name, size);
   }
   for (const { path: name, target } of found.links) {
     seen.add(name);
@@ -127,13 +129,14 @@ async function flagHidden(paths, { changes, unsure }, signal) {
 
 /**
  * Seals a run. Call it only after `killRun` confirmed that the run has ended. After a crash at
- * any step, call it again: a finished seal is returned as it was saved.
+ * any step, or after an error, call it again: a finished seal is returned as it was saved.
  * @param {{ paths: import('../contracts.mjs').RunPaths, identities: object,
  *   baseline: import('../contracts.mjs').Manifest, sourceKind: 'folder' | 'github',
  *   signal?: AbortSignal, caps?: object, maxBytes?: number, minFreeMb?: number }} request
  *   `maxBytes`: the most the project may hold now, which is the size of the baseline plus the
  *   disk limit of the run. A sparse file takes no space until it is read, and then all of it.
- *   Over `maxBytes`, or with less than `minFreeMb` (1024) left on the disk, the seal is `tooLarge`.
+ *   Over `maxBytes` the seal is `tooLarge`, for good. With less than `minFreeMb` (1024) left on
+ *   the disk it throws `low-space` and saves nothing, because the user can free some space.
  * @returns {Promise<import('../contracts.mjs').Seal & { sourceKind: string }>}
  */
 export async function seal({ paths, identities, baseline, sourceKind, signal, caps, maxBytes, minFreeMb }) {

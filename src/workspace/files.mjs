@@ -187,13 +187,21 @@ export async function clearPartialBlobs(paths) {
 
 const ROOM_CHECK_BYTES = 16 * 1048576;
 
-/** Stops before the disk is full. Asks the disk again after every few megabytes of blobs. */
+/**
+ * Stops before the disk is full. Asks the disk again after every few megabytes of blobs. This is
+ * not `too-large`: nothing is wrong with the project, and it works once there is more space.
+ */
 async function requireRoom(paths, budget, bytes) {
   budget.unchecked = (budget.unchecked ?? ROOM_CHECK_BYTES) + bytes;
   if (budget.unchecked < ROOM_CHECK_BYTES) return;
   budget.unchecked = 0;
   const disk = await fs.statfs(paths.blobs);
-  if (disk.bavail * disk.bsize < (budget.minFree ?? 0)) throw new AppError('too-large', 'There is too little free disk space to store the files of this project.');
+  const free = disk.bavail * disk.bsize;
+  const least = budget.minFree ?? 0;
+  if (free < least) {
+    const mb = (size) => Math.floor(size / 1048576);
+    throw new AppError('low-space', `There is too little free disk space: ${mb(free)} MB. The app needs at least ${mb(least)} MB. Free some space, then try again.`);
+  }
 }
 
 function tooLarge(what) {
@@ -310,7 +318,7 @@ export function decodeName(bytes) {
  * @param {object} options
  * @param {typeof FILE_CAPS} [options.caps]
  * @param {number} [options.maxBytes] a lower limit than `caps.bytes` for this walk
- * @param {number} [options.minFreeMb] storing files stops when the disk has less than this left
+ * @param {number} [options.minFreeMb] storing files stops with `low-space` when the disk has less than this left
  * @param {AbortSignal} [options.signal]
  * @param {(entry: { path: string, full: string, kind: 'folder' | 'file' | 'link', stat: object, budget: object })
  *   => Promise<boolean | void>} options.visit `false` for a folder means: do not look inside.

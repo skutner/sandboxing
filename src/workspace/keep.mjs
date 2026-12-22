@@ -2,7 +2,7 @@
 // decisions from the seal, checks everything before the first write, and can always be finished.
 
 import { randomBytes } from 'node:crypto';
-import { constants } from 'node:fs';
+import { constants, lstatSync } from 'node:fs';
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import { AppError } from '../contracts.mjs';
@@ -232,8 +232,11 @@ async function writeTemp(paths, step, temp, now, onStep) {
 }
 
 const claimFile = (paths) => path.join(paths.run, 'claim.json');
-/** exFAT gives every empty file the same number, so the times count too. */
-const claimOf = (step, stat) => JSON.stringify([step.n, ...[stat.ino, stat.birthtimeNs, stat.mtimeNs].map(String)]);
+/**
+ * Which empty file is ours. Its number would say nothing: exFAT gives every empty file the same
+ * one, and disks without fixed numbers give new ones after they were disconnected.
+ */
+const claimOf = (step, stat) => JSON.stringify([step.n, ...[stat.birthtimeNs, stat.mtimeNs].map(String)]);
 
 /** True for the empty file that this Keep itself put at a path, and for no other empty file. */
 async function isOurClaim(paths, step, now) {
@@ -242,10 +245,11 @@ async function isOurClaim(paths, step, now) {
 }
 
 /** Gives a new file its name. Unlike a rename, this cannot replace a file that just appeared. */
-async function placeNew(paths, step, temp, full, claimed, onStep) {
+async function placeNew(paths, step, temp, full, claimed, progress, onStep) {
   if (!claimed) {
     try {
       await fs.link(temp, full);
+      progress.changed = true;
       await onStep('linked');
       await fs.unlink(temp);
       return;
@@ -257,6 +261,7 @@ async function placeNew(paths, step, temp, full, claimed, onStep) {
     // which file that is, then fill it. A crash before the record leaves an empty file that
     // Finish reports as a conflict, because it could be the user's.
     const handle = await fs.open(full, 'wx').catch((cause) => { throw cause.code === 'EEXIST' ? new Blocked(TAKEN) : cause; });
+    progress.changed = true;
     try {
       await writeJson(claimFile(paths), { claim: claimOf(step, await handle.stat(big)) });
     } finally {
@@ -268,8 +273,28 @@ async function placeNew(paths, step, temp, full, claimed, onStep) {
   await fs.rename(temp, full);
 }
 
+/**
+ * Knows whether this Keep changed anything in the user's folder. The journal says so before the
+ * first change: when a crash comes after it and the user then edits the file, only the journal
+ * still tells that the original is in `backup` and nowhere else. A journal that does not say
+ * "untouched" counts as changed.
+ */
+function trackChanges(paths, journal, onStep) {
+  let saved = journal.untouched !== true;
+  return {
+    changed: saved,
+    /** Call it before anything that can change a file of the user. */
+    async announce() {
+      if (saved) return;
+      await writeJson(paths.journal, { ...journal, untouched: false });
+      saved = true;
+      await onStep('announced');
+    },
+  };
+}
+
 /** Does one step, or finds that it is already done. */
-async function applyStep(paths, journal, step, onStep) {
+async function applyStep(paths, journal, step, progress, onStep) {
   const { destination } = journal;
   const full = inside(destination, step.path);
   const temp = path.join(path.dirname(full), step.temp);
@@ -286,17 +311,24 @@ async function applyStep(paths, journal, step, onStep) {
     await onStep('backed-up');
   }
   if (step.action === 'delete') {
+    await progress.announce();
     await recheck(destination, step.path, now);
     await fs.unlink(full);
+    progress.changed = true;
     await onStep('deleted');
     return;
   }
   await makeParents(destination, step.path, onStep);
   try {
     await writeTemp(paths, step, temp, now, onStep);
+    await progress.announce();
     await recheck(destination, step.path, now);
-    if (step.before !== null) await fs.rename(temp, full);
-    else await placeNew(paths, step, temp, full, claimed, onStep);
+    if (step.before === null) {
+      await placeNew(paths, step, temp, full, claimed, progress, onStep);
+    } else {
+      await fs.rename(temp, full);
+      progress.changed = true;
+    }
   } catch (error) {
     await fs.rm(temp, { force: true }).catch(() => {});
     throw error;
@@ -304,31 +336,68 @@ async function applyStep(paths, journal, step, onStep) {
   await onStep('placed');
 }
 
+/** Like `lstatOrNull`, but at once. */
+function statNow(full) {
+  try {
+    return lstatSync(full, { throwIfNoEntry: false }) ?? null;
+  } catch (error) {
+    if (error.code === 'ENOTDIR') return null;
+    throw error;
+  }
+}
+
 /**
  * True when a path leads to a folder without passing a link. The text of the real path is not
  * compared, because some disks return an accented name in another Unicode form.
  */
-async function isRealFolder(folder) {
+function isRealFolder(folder) {
   for (let at = folder; ; at = path.dirname(at)) {
-    if (!(await lstatOrNull(at))?.isDirectory()) return false;
+    if (!statNow(at)?.isDirectory()) return false;
     if (path.dirname(at) === at) return true;
   }
 }
 
+/** Finish creates the folder of a GitHub project itself, as long as there is a place for it. */
+const canCreate = ({ destination, isNew }) => isNew && statNow(destination) === null && isRealFolder(path.dirname(destination));
+
+/**
+ * True when the folder to write to does not exist, and Finish cannot create it. Anything else in
+ * its place counts as existing, and so does a question that failed: a disk or a permission can
+ * come back. Answers at once, so that an old answer is never used.
+ * @param {{ destination: string, isNew: boolean }} journal
+ */
+export function isDestinationGone(journal) {
+  try {
+    return statNow(journal.destination) === null && !canCreate(journal);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The numbers of the finished steps, for endKeep(), which can no longer look at the files. Each is
+ * in brackets, so that a number that was cut off does not count.
+ */
+const finishedFile = (paths) => path.join(paths.run, 'keep-finished.txt');
+
 async function apply(paths, journal, onStep) {
   const { destination } = journal;
-  if (journal.isNew && (await lstatOrNull(destination)) === null) await fs.mkdir(destination);
-  if (!(await isRealFolder(destination))) {
-    throw new AppError('failed', 'The folder to write to is no longer there. Put it back, then finish.');
+  if (canCreate(journal)) await fs.mkdir(destination);
+  if (!isRealFolder(destination)) {
+    throw new AppError('failed', isDestinationGone(journal)
+      ? 'The folder to write to is no longer there. Put it back, then finish.'
+      : 'The folder to write to is no longer there: something else has its place. Put it back, then finish.');
   }
+  const progress = trackChanges(paths, journal, onStep);
   const written = [];
   const conflicts = [];
   const touched = new Set([destination]);
   // One at a time, deletions first, in the order of the journal.
   for (const step of journal.steps) {
     try {
-      await applyStep(paths, journal, step, onStep);
+      await applyStep(paths, journal, step, progress, onStep);
       written.push(step.path);
+      await fs.appendFile(finishedFile(paths), `[${step.n}]`, { mode: 0o600 }).catch(() => {}); // Keep works without it
       for (let at = path.dirname(inside(destination, step.path)); at.length > destination.length; at = path.dirname(at)) touched.add(at);
     } catch (error) {
       conflicts.push({ path: step.path, reason: reasonOf(error) });
@@ -337,8 +406,21 @@ async function apply(paths, journal, onStep) {
   for (const folder of touched) await syncFolder(folder).catch(() => {}); // a deleted file's folder may be gone
   const result = { written: written.sort(), conflicts };
   await onStep('applied');
-  await writeJson(paths.journal, { ...journal, state: 'done', finishedAt: Date.now(), result });
+  if (written.length === 0 && !progress.changed) {
+    // The user's folder is as it was, so this Keep never happened, and the review can go on.
+    await fs.rm(finishedFile(paths), { force: true }); // first, or it could count for the next Keep
+    await fs.rm(paths.journal);
+    await syncFolder(paths.run);
+    return result;
+  }
+  await close(paths, journal, result);
   return result;
+}
+
+/** Ends the journal. Without this the run can never be deleted. */
+async function close(paths, journal, result) {
+  await writeJson(paths.journal, { ...journal, state: 'done', finishedAt: Date.now(), result });
+  await fs.rm(finishedFile(paths), { force: true }).catch(() => {});
 }
 
 // ---------------------------------------------------------------------------
@@ -348,7 +430,8 @@ async function apply(paths, journal, onStep) {
  *
  * Any conflict found by the check at the start: nothing is written and `written` is empty.
  * If someone changes a file while Keep is writing, that file is left alone and listed in
- * `conflicts`, next to the files in `written`. Asking for the same Keep again finishes it or
+ * `conflicts`, next to the files in `written`. When nothing at all was changed, no journal is
+ * left, and another choice can be kept. Otherwise asking for the same Keep again finishes it or
  * returns the same result. Originals are in `paths.backup`, under the number of the change.
  *
  * @param {object} request
@@ -392,7 +475,7 @@ export async function keep({ paths, seal, sealId, numbers, destination, onStep =
     if (conflicts.length > 0) return { written: [], conflicts };
 
     // From here on the whole intent is on disk, so finishKeep() can complete it.
-    const journal = { state: 'working', request, destination: target, isNew: !exists, steps };
+    const journal = { state: 'working', untouched: true, request, destination: target, isNew: !exists, steps };
     await writeJson(paths.journal, journal);
     await onStep('journal');
     return await apply(paths, journal, onStep);
@@ -403,13 +486,50 @@ export async function keep({ paths, seal, sealId, numbers, destination, onStep =
 
 const finish = (paths, journal, onStep) => (journal.state === 'done' ? journal.result : apply(paths, journal, onStep));
 
+const NONE = 'There is no unfinished Keep.';
+
 /** Completes a Keep that was cut off. Safe to repeat; returns what `keep` would have returned. */
 export async function finishKeep({ paths, onStep = () => {} }) {
   const journal = await readJson(paths.journal);
-  if (journal === null) throw new AppError('not-found', 'There is no unfinished Keep.');
+  if (journal === null) throw new AppError('not-found', NONE);
   try {
     return await finish(paths, journal, onStep);
   } catch (error) {
     throw explain(error);
   }
+}
+
+/**
+ * Ends a Keep that was cut off and whose folder no longer exists, so that it can never be
+ * finished. Changes nothing outside the run, and leaves `backup` alone. `conflicts` holds what
+ * was not finished. Refuses while the folder is there.
+ */
+export async function endKeep({ paths }) {
+  try {
+    const journal = await readJson(paths.journal);
+    if (journal === null) throw new AppError('not-found', NONE);
+    if (journal.state === 'done') return journal.result;
+    if (!isDestinationGone(journal)) throw new AppError('busy', 'The folder is there again, so keeping the files can still be finished.');
+    const text = await fs.readFile(finishedFile(paths), 'utf8').catch(() => '');
+    const finished = new Set([...text.matchAll(/\[(\d+)\]/g)].map((match) => Number(match[1])));
+    const result = { written: [], conflicts: [] };
+    for (const step of journal.steps) {
+      if (finished.has(step.n)) result.written.push(step.path);
+      else result.conflicts.push({ path: step.path, reason: await whyUnfinished(paths, journal, step) });
+    }
+    result.written.sort();
+    await close(paths, journal, result);
+    return result;
+  } catch (error) {
+    throw explain(error);
+  }
+}
+
+/** The folder is gone, so only what is saved in the run can tell how far a step came. */
+async function whyUnfinished(paths, { untouched }, step) {
+  if (step.before === null) return untouched === true ? 'It was not written.' : 'It was not written, as far as the app knows.';
+  // Every original is backed up before it is touched.
+  const saved = await lstatOrNull(path.join(paths.backup, String(step.n), path.basename(step.path)));
+  if (saved === null) return 'It was not changed.';
+  return 'The app was interrupted at this file, so it may have been changed. The original is in the backup folder.';
 }

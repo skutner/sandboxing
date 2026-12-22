@@ -497,6 +497,156 @@ test('after a restart, an interrupted Keep offers Finish', async (t) => {
   assert.deepEqual([page.text('result-title'), page.text('again')], ['Keeping files was interrupted', 'Finish']);
 });
 
+test('when the folder of an interrupted Keep is gone, the run can be closed, and the page says what that means first', async (t) => {
+  const gone = { state: 'keeping', sealId: 'a', destinationGone: '/gone/project', backupFolder: '/runs/x/backup' };
+  const { page, manager, another } = await open(t, { run: gone });
+  assert.match(page.text('result-text'), /not there: \/gone\/project\. Put the folder back, or connect its disk/);
+  assert.equal(page.text('again'), 'Finish', 'Finish stays, because the folder can come back');
+  assert.equal(page.shows('end-keep'), true);
+  assert.equal(page.shows('result-backup'), false);
+  page.$('end-keep').click();
+  await page.until(() => page.$('confirm-end').open);
+  assert.equal(manager.calls.length, 0, 'nothing happens before the user confirms');
+  assert.match(page.text('confirm-end'), /gone for good.*can no longer be kept.*7 more days in: \/runs\/x\/backup/s);
+  page.$('confirm-end-cancel').click();
+  assert.deepEqual([page.$('confirm-end').open, manager.calls.length], [false, 0]);
+  page.$('end-keep').click();
+  await page.until(() => page.$('confirm-end').open);
+  page.$('confirm-end-go').click();
+  await page.until(() => page.text('result-title') === 'The run is closed');
+  assert.deepEqual(lists(page), { 'Not completed (1)': ['invoice\\u{202E}fdp.exe – It was not written.'], 'Completed before the interruption (1)': ['src/index.js'] });
+  assert.equal(page.shows('result-backup'), true);
+  assert.equal(page.shows('end-keep'), false);
+  assert.deepEqual(manager.calls.map(([name]) => name), ['endKeep']);
+  const second = another(page.token());
+  await second.until(() => second.view() === 'result');
+  assert.match(second.text('result-text'), /closed before all chosen files were kept/);
+  assert.doesNotMatch(second.text('result-text'), /stay in your folder/);
+});
+
+test('closing is not offered while the folder is there, also when it came back after the page was loaded', async (t) => {
+  const there = await open(t, { run: { state: 'keeping', sealId: 'a' } });
+  assert.equal(there.page.shows('end-keep'), false);
+  const { page, manager } = await open(t, { run: { state: 'keeping', sealId: 'a', destinationGone: '/gone' } });
+  delete manager.state().run.destinationGone;
+  page.$('end-keep').click();
+  await page.until(() => !page.shows('end-keep'));
+  await sleep(30);
+  assert.deepEqual([page.$('confirm-end').open, manager.calls.length], [false, 0]);
+  assert.match(page.text('result-text'), /can finish the rest/);
+});
+
+test('a Finish that wrote nothing leads back to the review, with the files that were in the way', async (t) => {
+  const { page } = await open(t, { change: (fake) => {
+    const { state } = fake;
+    let interrupted = true;
+    fake.state = () => { const now = state(); return now.run && interrupted ? { ...now, run: { ...now.run, state: 'keeping' } } : now; };
+    fake.keep = async () => { interrupted = false; return { written: [], conflicts: [{ path: 'mine.txt', reason: 'It changed.' }] }; };
+  }, run: { state: 'review', sealId: '1000'.padStart(64, '0'), ending: 'exited', counts: { added: 5 } } });
+  assert.equal(page.text('again'), 'Finish');
+  page.$('again').click();
+  await page.until(() => page.view() === 'review' && boxes(page).length > 0);
+  await quiet(page);
+  assert.match(page.text('keep-error'), /^Nothing was written.*mine\.txt – It changed\./);
+});
+
+test('a Finish that wrote nothing, but had changed files before, says so and names the originals', async (t) => {
+  const { page } = await open(t, { run: { state: 'keeping', sealId: 'a' }, change: (fake) => {
+    fake.keep = async () => {
+      Object.assign(fake.state().run, { state: 'done', backupFolder: '/runs/x/backup' });
+      return { written: [], conflicts: [{ path: 'mine.txt', reason: 'It changed.' }] };
+    };
+  } });
+  page.$('again').click();
+  await page.until(() => page.text('result-title') === 'The changes could not be completed');
+  assert.match(page.text('result-text'), /had begun to change your folder/);
+  assert.deepEqual(lists(page), { 'Not kept (1)': ['mine.txt – It changed.'] });
+  assert.match(page.text('result-backup'), /\/runs\/x\/backup$/);
+});
+
+test('review: changes that could not be collected can be collected again, without a restart', async (t) => {
+  const { page, manager, another } = await open(t);
+  fill(page, 'full');
+  page.$('start').click();
+  await page.until(() => page.view() === 'review');
+  const second = another(page.token());
+  await second.until(() => second.view() === 'review');
+  assert.match(page.text('review-problem'), /too little free disk space: 200 MB\.$/);
+  assert.deepEqual([page.shows('collect'), page.shows('keep')], [true, false]);
+  page.$('collect').click();
+  await page.until(() => page.view() === 'review' && boxes(page).length > 0 && page.$('more').disabled === false, 'the review');
+  assert.deepEqual([page.shows('collect-block'), page.shows('review-problem'), page.shows('review-changed')], [false, false, false]);
+  assert.deepEqual(ticked(page), [1, 2, 3, 4, 9], 'this list is the first one, so nothing "changed since you looked"');
+  assert.equal(manager.calls.filter(([name]) => name === 'collect').length, 1);
+  second.document.fire('visibilitychange'); // the other tab only looks again
+  await second.until(() => boxes(second).length > 0);
+  assert.deepEqual([second.shows('review-changed'), ticked(second)], [false, [1, 2, 3, 4, 9]]);
+});
+
+test('review: a second try that fails shows its own reason', async (t) => {
+  const { page } = await open(t, { change: (fake) => {
+    let tries = 0;
+    fake.collect = async () => { tries += 1; fake.state().run.problem = `Try ${tries} failed.`; };
+  } });
+  fill(page, 'full');
+  page.$('start').click();
+  await page.until(() => page.view() === 'review');
+  for (const n of [1, 2]) {
+    page.$('collect').click();
+    await page.until(() => page.text('review-problem') === `Try ${n} failed.` && page.text('collect-error') !== '');
+    assert.equal(page.$('collect').disabled, false);
+  }
+});
+
+test('review: only a run that is too large for good says that it can only be discarded', async (t) => {
+  const { page } = await open(t);
+  fill(page, 'large');
+  page.$('start').click();
+  await page.until(() => page.view() === 'review');
+  assert.match(page.text('review-problem'), /You can only discard this run\.$/);
+  assert.equal(page.shows('collect-block'), false);
+});
+
+test('review: without a known ending nothing is ticked, and the page does not say that the program ended by itself', async (t) => {
+  const { page } = await open(t, { run: { state: 'review', sealId: '1000'.padStart(64, '0'), counts: { added: 5 }, problem: 'No network. The main command did not run.' } });
+  await page.until(() => boxes(page).length > 0);
+  assert.deepEqual(ticked(page), []);
+  assert.equal(page.text('review-ending'), 'The run has ended.');
+  assert.equal(page.text('review-problem'), 'No network. The main command did not run.');
+  assert.match(page.text('review-cut'), /did not go as planned.*Nothing is ticked/);
+});
+
+test('a stuck run is asked to stop again only when that can help', async (t) => {
+  const { page } = await open(t, { run: { ...running, state: 'stuck', problem: 'It goes on.', canRetry: true } });
+  assert.match(page.text('run-problem'), /^It goes on\. .*Try to stop it again/);
+  assert.equal(page.text('stop'), 'Try to stop again');
+  const damaged = await open(t, { run: { ...running, state: 'stuck', problem: 'Save this first.', canRetry: false } });
+  assert.equal(damaged.page.text('run-problem'), 'Save this first.');
+  assert.equal(damaged.page.text('stop'), 'Look again');
+});
+
+test('setup: the originals of earlier runs are listed with project, folder and the date they are deleted', async (t) => {
+  const backup = (n) => ({ folder: `/runs/${n}/backup`, project: `/projects/${n}`, deletedAt: new Date(2026, 11, n, 10, 5).getTime() });
+  const list = (page) => page.document.querySelectorAll('[data-backups]').find((box) => box.closest(`#view-${page.view()}`));
+  const none = await open(t);
+  assert.equal(list(none.page).hidden, true);
+  for (const scenario of ['ready', 'blocked']) {
+    const { page } = await open(t, { scenario, backups: [5, 4, 3, 2, 1].map(backup) });
+    const box = list(page);
+    assert.equal(box.hidden, false, scenario);
+    assert.deepEqual(box.querySelectorAll('.path').map((path) => path.textContent), [5, 4, 3, 2, 1].flatMap((n) => [`/projects/${n}`, `/runs/${n}/backup`]));
+    assert.match(box.textContent, /deletes them on December 5, 2026 at 10:05\sAM/);
+    assert.equal(box.querySelector('summary').textContent, 'Show 2 more');
+  }
+  const { page } = await open(t);
+  await runToReview(page);
+  page.$('keep').click();
+  await page.until(() => page.view() === 'result');
+  page.$('again').click();
+  await page.until(() => page.view() === 'setup');
+  assert.equal(list(page).hidden, false, 'after a Keep, on the way to the next run');
+});
+
 const running = { state: 'running', request: { source: { kind: 'folder', path: '/' }, command: 'x', network: false, limits: {} } };
 
 test('output without line breaks is trimmed like any other', async (t) => {

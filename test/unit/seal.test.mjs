@@ -255,7 +255,7 @@ describe('seal', { concurrency: true }, () => {
     assert.ok(find(result, 'new').reason.includes(path.join(outside, 'secret')));
   });
 
-  test('a sparse file, or too little free space, leaves only Discard', posix, async (t) => {
+  test('a sparse file leaves only Discard', posix, async (t) => {
     const run = await setUp(t, { a: '1' });
     fs.truncateSync(path.join(run.work, 'a'), 3 * 2 ** 30); // takes no space until it is read
     const before = fs.statfsSync(run.base);
@@ -263,11 +263,32 @@ describe('seal', { concurrency: true }, () => {
     const after = fs.statfsSync(run.base);
     assert.deepEqual([result.tooLarge, result.changes], [true, []]);
     assert.ok((before.bavail - after.bavail) * before.bsize < 1e9, 'its bytes were not written out');
-    const full = await setUp(t, { a: '1' });
-    assert.equal((await full.seal({ minFreeMb: Number.MAX_SAFE_INTEGER })).tooLarge, true);
     const exact = await setUp(t, { a: '1' });
     write(exact.work, { a: '12', b: '34' });
     assert.equal((await exact.seal({ maxBytes: 4 })).tooLarge, false);
+  });
+
+  test('too little free space is an error that is not saved, and sealing works once there is more', posix, async (t) => {
+    const run = await setUp(t, { a: '1' });
+    write(run.work, { a: '2' });
+    for (let i = 0; i < 2; i += 1) {
+      await assert.rejects(run.seal({ minFreeMb: Number.MAX_SAFE_INTEGER }), { code: 'low-space', message: /too little free disk space: \d+ MB/ });
+      assert.equal(fs.existsSync(run.paths.seal), false, 'nothing is decided');
+    }
+    const result = await run.seal();
+    assert.deepEqual([result.tooLarge, brief(result)], [false, { a: 'changed' }]);
+  });
+
+  test('a small source file that replaces one in another encoding is flagged, because its diff cannot be shown', posix, async (t) => {
+    const before = { 'latin.js': Buffer.from('caf\xe9\n', 'latin1'), 'utf16.py': Buffer.from('\ufeffx = 1\n', 'utf16le'), 'zero.sh': 'a\0b\n', 'plain.js': 'a\n', 'note.txt': Buffer.from('\xe9', 'latin1') };
+    const run = await setUp(t, before);
+    write(run.work, Object.fromEntries(Object.keys(before).map((name) => [name, 'evil()\n'])));
+    const { changes } = await run.seal();
+    assert.deepEqual(changes.map((change) => [change.path, change.risks.length]), [['latin.js', 1], ['note.txt', 0], ['plain.js', 0], ['utf16.py', 1], ['zero.sh', 1]]);
+    for (const change of changes) {
+      const { complete } = await diffOf({ paths: run.paths, change });
+      assert.equal(complete || change.risks.length > 0 || change.path === 'note.txt', true, `${change.path}: a source file is shown in full or flagged`);
+    }
   });
 
   test('a Git repository without a .git folder is flagged', posix, async (t) => {

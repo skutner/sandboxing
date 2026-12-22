@@ -17,6 +17,7 @@ export const ERROR_STATUS = Object.freeze({
   conflict: 409, // Keep found conflicts; nothing was written
   'wrong-seal': 409,
   'too-large': 413,
+  'low-space': 507, // free some space, then try again
   unavailable: 503, // this computer cannot run the sandbox
   failed: 500,
 });
@@ -282,7 +283,7 @@ export const FILE_CAPS = Object.freeze({ entries: 250000, bytes: 10 * 1024 ** 3,
  * @typedef {object} RunView
  * @property {string} id
  * @property {string} state one of RUN_STATES
- * @property {string} [ending] one of ENDINGS
+ * @property {string} [ending] one of ENDINGS; empty when the main command could not start, or when programs went on after it and were ended later
  * @property {number} [exitCode]
  * @property {RunRequest} request
  * @property {number} startedAt
@@ -291,7 +292,9 @@ export const FILE_CAPS = Object.freeze({ entries: 250000, bytes: 10 * 1024 ** 3,
  * @property {string} [sealId]
  * @property {Record<string, number>} [counts] changes by kind
  * @property {string} [problem] what went wrong, for `failed` and `stuck`
- * @property {string} [backupFolder] after a Keep: where the replaced and deleted originals are for 7 days
+ * @property {string} [backupFolder] where the replaced and deleted originals are: for 7 days after a Keep, and while an interrupted one can be ended
+ * @property {boolean} [canRetry] another try can help: `stop` in `stuck`, `collect` in `review` without a seal
+ * @property {string} [destinationGone] the folder of an interrupted Keep that no longer exists; only then `endKeep` works
  *
  * @typedef {{ folder: string, project: string, deletedAt: number }} Backup originals that a Keep replaced or
  *   deleted: where they are, the project they belong to, and when the app deletes them
@@ -300,6 +303,8 @@ export const FILE_CAPS = Object.freeze({ entries: 250000, bytes: 10 * 1024 ** 3,
  * @property {() => { capabilities: Capabilities, ranges: object, defaults: Limits, run: RunView | null, backups: Backup[] }} state
  *   `backups` holds every backup that still exists, also from runs that are no longer shown
  * @property {() => Promise<void>} checkAgain repeats the self-test
+ * @property {(id: string) => Promise<void>} collect tries again to collect the changes of a run in `review` without a seal
+ * @property {(id: string) => Promise<{ written: string[], conflicts: Conflict[] }>} endKeep ends an interrupted Keep whose folder no longer exists
  * @property {(request: RunRequest) => Promise<{ id: string }>} start
  * @property {(id: string) => Promise<void>} stop
  * @property {(id: string) => Promise<void>} discard

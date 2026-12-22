@@ -35,6 +35,7 @@ function openBrowser(url) {
 const options = readOptions();
 let server;
 let stopping;
+let failure; // why the app could not start
 
 async function stop() {
   if (stopping !== undefined) {
@@ -43,12 +44,17 @@ async function stop() {
   }
   stopping = performance.now();
   say('Stopping. Press Ctrl+C again to quit at once; the next start then cleans up.');
-  const manager = await opening.catch(() => undefined);
+  const manager = await opening.catch((error) => { failure = error; });
   await server?.close();
   await manager?.close();
-  const state = manager?.state().run?.state;
-  if (state === 'stuck') say('Some programs of the last run may still be running. Start the app again to end them.');
-  process.exit(0);
+  const run = manager?.state().run;
+  if (run?.state === 'stuck') {
+    say('Some programs of the last run may still be running.');
+    // Without a readable record the next start cannot end them either. The problem says what to do.
+    say(run.canRetry ? 'Start the app again to end them.' : run.problem);
+  }
+  if (failure) console.error(visible(failure.message));
+  process.exit(failure ? 1 : 0);
 }
 for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, stop);
 // When the terminal window is closed, writing to it fails. The run must still be stopped cleanly.
@@ -66,7 +72,8 @@ try {
     if (options.browser) openBrowser(server.url);
   }
 } catch (error) {
-  if (stopping === undefined) {
+  failure = error;
+  if (stopping === undefined) { // otherwise stop() reports it
     console.error(visible(error.message));
     await opening.then((manager) => manager.close(), () => {});
     process.exit(1);

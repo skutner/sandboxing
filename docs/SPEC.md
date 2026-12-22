@@ -41,7 +41,8 @@ Also `failed` (no workspace worth reviewing; shows any leftover path) and `stuck
 - `ending` is one of: exited, install-failed, stopped, time, memory, processes, disk, runner-lost, interrupted.
 - A failed install goes to sealing. The main command does not run.
 - On Windows the system refuses programs over the process limit, usually without saying so. Such a run can end as `exited`, and the page says that more programs cannot start.
-- If `ending` is not `exited`, the review page says files may be cut off, and nothing is ticked.
+- If `ending` is not `exited`, the review page says files may be cut off, and nothing is ticked. `ending` is empty when the main command could not start after an install, or when programs went on after the command and were ended later.
+- A record is damaged only when it cannot be parsed or fails its checks. One that cannot be read is read again on Stop. Both block new runs. When `keep.json` exists or `backup/` is not empty, the message names the backup folder before anything about deleting.
 - Recovery at start: `preparing` -> `killRun` if a marker was recorded; once confirmed, delete the run and show it as `failed`. If not confirmed, `stuck`; a retry that succeeds then deletes it, because there is nothing to review. `installing`, `running`, `stopping`, `sealing`, `stuck` -> `killRun`, then seal again from the start. `review` -> kept. `keeping` -> offer Finish. `discarding` -> continue.
 - State files live outside the box and are written to a temporary file, synced, then renamed. The app never reads its own state from the workspace.
 
@@ -126,13 +127,15 @@ MXC grants the system folders. The app adds only these, read-only, and shows the
 4. Write the manifest from those results. `sealId` is the hash of the manifest.
 5. After the manifest exists, nothing reads `sealed/` again. It is only deleted.
 
-The page, diffs and Keep use blobs and the manifest only. That is what makes "keep exactly what was reviewed" true, even if a process survived. Over the caps, only Discard is offered. A crash before step 4 repeats sealing from step 1.
+The page, diffs and Keep use blobs and the manifest only. That is what makes "keep exactly what was reviewed" true, even if a process survived. Over the caps, only Discard is offered. Sealing stops below 256 MB of free space, which is lower than the 1 GB that stops a run. That is an error, never a saved result, and the page offers another try. A crash before step 4 repeats sealing from step 1.
 
 ### Keeping
 
 - The request carries `sealId` and change numbers. A different `sealId` is rejected.
 - Check everything first: each parent in the destination is a real folder, each target still has its original hash or is still absent, no two chosen names collide. Any conflict: write nothing and list it.
 - Per file: record intent, back up the original, write a temporary file beside it from the blob, sync, check the hash, recheck the target, rename. New files use exclusive creation. Deletes move the original to `backup/`.
+- The journal records, before the first change, that the user's folder may have changed. A Keep or Finish that changed nothing removes the journal and goes back to `review`.
+- When the folder of an interrupted Keep no longer exists, the user can end the Keep. Unfinished files are listed, and the backup stays for 7 days. This is never offered while the folder exists.
 - Finish after a crash skips files that already match. Replaying Keep returns the same result.
 - New or changed links are never kept. Setuid bits are never set.
 - GitHub: the chosen folder must be new or empty. Every file in the manifest is offered, from blobs. Links are listed, not recreated.
@@ -288,11 +291,13 @@ P1 starts after the coordinator hands over `prototypes/limits` and the workflow.
 | Call | Result |
 |---|---|
 | `POST /api/session { code }` | `{ token }`; 401 wrong, 429 too fast |
-| `GET /api/state` | capabilities, labels, setup steps, current run, and `keeps: { atWork, done }`, which tells a Keep that is working from one that was interrupted |
+| `GET /api/state` | capabilities, labels, setup steps, current run, `backups: [{ folder, project, deletedAt }]`, and `keeps: { atWork, done }`, which tells a Keep that is working from one that was interrupted |
 | `POST /api/capabilities/check` | 202; repeats the self-test; 409 during a run |
 | `POST /api/folders { path }` | subfolder names, for the picker |
 | `POST /api/runs { source, command, install?, network, readable[], limits, acknowledged[] }` | 201 `{ id }`; 400 names the field; 409 if a run is active or a gap is not acknowledged |
 | `POST /api/runs/:id/stop`, `/discard` | 202; safe to repeat. Discard returns `{ kept }`, true when files of this run had already reached the folder |
+| `POST /api/runs/:id/collect` | 202; collects the changes again after an error; 409 when there is nothing to collect |
+| `POST /api/runs/:id/end` | 200 with `written`, `deleted` and `conflicts`; ends an interrupted Keep whose folder no longer exists; 409 while it exists |
 | `GET /api/runs/:id/events?after=N` | streamed JSON lines, read with `fetch` |
 | `GET /api/runs/:id/changes?cursor=`, `/changes/:n` | pages of changes; one diff |
 | `POST /api/runs/:id/keep { sealId, changes[], destination? }` | 200 with `written` and `conflicts`, which can both hold files when something changed during Keep; 409 with conflicts only when nothing was written. `deleted` names the files in `written` that were deleted, when that is known. `changes` holds numbers and `[from, to]` pairs, so that a large project fits in the body |

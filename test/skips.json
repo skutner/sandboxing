@@ -14,7 +14,8 @@
       "names that differ only by case collide only on a disk that ignores case",
       "a full disk stops Keep cleanly, and it can be finished later",
       "works on a disk without hard links",
-      "a new folder with an accented name works on a disk that stores it differently"
+      "a new folder with an accented name works on a disk that stores it differently",
+      "a new file that was cut off is recognised after its disk was disconnected"
     ],
     "test/unit/state-root.test.mjs": [
       "deletes files with macOS flags and access rules"
@@ -32,6 +33,9 @@
     ],
     "test/unit/engine.test.mjs": [
       "Windows: a command of several lines is refused, because only the first would run"
+    ],
+    "test/unit/manager.test.mjs": [
+      "the same on a disk that is really nearly full"
     ]
   },
   "win32": {
@@ -90,7 +94,13 @@
       "a destination that became a link is not written to, and works again when it is back",
       "a file that appears at the last moment is never overwritten, without hard links",
       "a run with an unfinished Keep cannot be deleted",
-      "an empty file of the user is never taken for our own"
+      "an empty file of the user is never taken for our own",
+      "a new file that was cut off is recognised after its disk was disconnected",
+      "a Finish that changes nothing forgets the Keep, and another choice can be kept",
+      "a Finish that finds its own change edited does not count as one that changed nothing",
+      "a Keep whose folder is gone can be ended: what was not finished is listed, and the originals stay",
+      "only a folder that does not exist, and that Finish cannot create, counts as gone",
+      "a new folder whose place is gone cannot be finished, and is not created elsewhere"
     ],
     "test/unit/macos.test.mjs": [
       "only processes that carry the marker are selected",
@@ -121,8 +131,10 @@
       "the id covers everything that is reviewed",
       "a Git repository without a .git folder is flagged",
       "a change that cannot be viewed is flagged",
-      "a sparse file, or too little free space, leaves only Discard",
-      "many large source files are flagged without comparing them all"
+      "a sparse file leaves only Discard",
+      "many large source files are flagged without comparing them all",
+      "too little free space is an error that is not saved, and sealing works once there is more",
+      "a small source file that replaces one in another encoding is flagged, because its diff cannot be shown"
     ],
     "test/unit/state-root.test.mjs": [
       "is created private, and opens again",
@@ -161,13 +173,23 @@
     "test/unit/manager.test.mjs": [
       "a shared folder with a socket in it is refused, also when the socket appears later",
       "when the marker cannot be saved, nothing starts",
-      "changes that could not be collected are collected after a restart"
+      "changes that could not be collected are collected after a restart",
+      "the same on a disk that is really nearly full",
+      "a record that only cannot be read is not called damaged, and Stop reads it again",
+      "originals that cannot be looked at are treated as the only copies",
+      "copies that cannot be deleted do not turn a Keep into a failure",
+      "a Discard is on disk before anything is deleted, so it goes on after a crash"
     ],
     "test/sandbox/swap.test.mjs": [
       "the program cannot replace them, and could if the box were not locked"
     ],
     "test/sandbox/lifecycle.test.mjs": [
-      "the app itself: signs in, runs, stops cleanly with Ctrl+C, and shows the run at the next start"
+      "the app itself: signs in, runs, stops cleanly with Ctrl+C, and shows the run at the next start",
+      "the app itself: says what is in the way of the next run when it closes, and names a port that is in use"
+    ],
+    "test/unit/entry.test.mjs": [
+      "a start that fails ends with the reason and with exit code 1",
+      "a start that fails after Ctrl+C does so too"
     ]
   }
 }

@@ -4,6 +4,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -17,7 +18,36 @@ import { keep } from '../../src/workspace/keep.mjs';
 import { openStateRoot } from '../../src/workspace/state-root.mjs';
 
 const LIMITS = Object.freeze({ memoryMb: 512, cpuPercent: 100, maxProcesses: 64, timeSeconds: 60, diskMb: 100 });
+const MB = 1048576;
 const DAY = 24 * 60 * 60 * 1000;
+const posix = { skip: process.platform === 'win32' && 'needs POSIX files' };
+const notRoot = { skip: posix.skip || (process.getuid?.() === 0 && 'root can read everything') };
+
+/**
+ * What a state root is told by the file system, instead of the truth: `freeMb` for its free disk
+ * space, and `onCopy` before each file that is copied into a run. Set once for all tests, because
+ * they run at the same time.
+ */
+const pretend = new Map();
+const pretended = (file) => [...pretend].find(([root]) => String(file).startsWith(root))?.[1];
+const { statfs, copyFile } = fs.promises;
+fs.promises.statfs = async (folder, ...rest) => {
+  const freeMb = pretended(folder)?.freeMb;
+  return freeMb === undefined ? statfs(folder, ...rest) : { bsize: 1, bavail: freeMb * MB };
+};
+fs.promises.copyFile = async (from, to, ...rest) => {
+  pretended(to)?.onCopy?.();
+  return copyFile(from, to, ...rest);
+};
+syncBuiltinESMExports();
+
+/** The clean-up of each manager, so that a test need not wait an hour for it. */
+const hourly = [];
+const { setInterval: realInterval } = globalThis;
+globalThis.setInterval = (run, ms, ...rest) => {
+  if (ms === 60 * 60 * 1000) hourly.push(run);
+  return realInterval(run, ms, ...rest);
+};
 
 const able = ({ unavailable = [], ...more } = {}) => ({
   canRun: true,
@@ -69,23 +99,28 @@ function write(root, files) {
 }
 
 /** A private state root, a project, and `open()`, which can be called again like a restart. */
-async function setUp(t, { files = { 'a.txt': 'one\n', 'b.txt': 'two\n' }, ...defaults } = {}) {
-  const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'sbx-')));
+async function setUp(t, { files = { 'a.txt': 'one\n', 'b.txt': 'two\n' }, parent = os.tmpdir(), ...defaults } = {}) {
+  const base = fs.realpathSync(fs.mkdtempSync(path.join(parent, 'sbx-')));
   const project = path.join(base, 'project');
   fs.mkdirSync(project);
   write(project, files);
   const { root } = await openStateRoot({ base });
   const managers = [];
-  t.after(async () => {
+  const cleanUp = async () => {
     await Promise.all(managers.map((manager) => manager.close()));
+    pretend.delete(root);
+    if (!fs.existsSync(base)) return;
     // After a failure in the middle of a run, `box` is still locked.
     if (process.platform !== 'win32') execFileSync('/bin/chmod', ['-R', 'u+rwx', base]);
     fs.rmSync(base, { recursive: true, force: true });
-  });
+  };
+  t.after(cleanUp);
   return {
     base,
     root,
     project,
+    cleanUp,
+    pretend: (values) => pretend.set(root, values),
     runs: () => fs.readdirSync(path.join(root, 'runs')),
     async open({ programs = [], confirm, ...more } = {}) {
       const engine = fakeEngine(programs, { confirm });
@@ -265,6 +300,37 @@ describe('the run manager', { concurrency: true }, () => {
     assert.equal(fs.readFileSync(path.join(env.project, 'a.txt'), 'utf8'), 'one\n');
   });
 
+  test('Stop ends the copy and the download at once', { timeout: 20000 }, async (t) => {
+    const env = await setUp(t, { files: Object.fromEntries(Array.from({ length: 400 }, (_, i) => [`f${i}`, 'x'])) });
+    const { manager } = await env.open({ fetch: (_, { signal }) => new Promise((resolve, reject) => { signal.addEventListener('abort', () => reject(signal.reason)); }) });
+    let copied = 0;
+    env.pretend({ onCopy() { copied += 1; if (copied === 1) manager.stop(manager.state().run.id); } });
+    await manager.start(env.request());
+    await follow(manager);
+    assert.equal(stateOf(manager), 'failed');
+    assert.ok(copied > 0 && copied < 100, `${copied} of 400 files were copied`);
+    const { id } = await manager.start(env.request({ source: { kind: 'github', url: 'https://github.com/owner/project' } }));
+    await manager.stop(id);
+    await follow(manager); // the download itself never ends
+    assert.equal(stateOf(manager), 'failed');
+  });
+
+  test('the first reason to stop counts', async (t) => {
+    for (const first of ['user', 'disk']) {
+      const env = await setUp(t);
+      let watch;
+      const watchDisk = ({ onExceeded }) => { watch = onExceeded; return { usedMb: () => 0, stop: () => {}, ready: Promise.resolve() }; };
+      const { manager, engine } = await env.open({ watchDisk, programs: [({ stopped }) => stopped] });
+      const { id } = await manager.start(env.request());
+      await until(() => engine.starts.length === 1, 'the program starts');
+      const reasons = [() => manager.stop(id), () => watch({ reason: 'limit', usedMb: 1 })];
+      for (const stop of first === 'user' ? reasons : reasons.reverse()) stop();
+      await follow(manager);
+      const { ending, problem } = manager.state().run;
+      assert.deepEqual([ending, problem], first === 'user' ? ['stopped', undefined] : ['disk', 'The run wrote more than its disk limit.']);
+    }
+  });
+
   test('Stop during the copy deletes the copy, and nothing starts', async (t) => {
     const env = await setUp(t, { files: Object.fromEntries(Array.from({ length: 300 }, (_, i) => [`f${i}`, 'x'.repeat(5000)])) });
     const { manager, engine } = await env.open();
@@ -350,6 +416,115 @@ describe('the run manager', { concurrency: true }, () => {
     assert.equal(stateOf(again), 'done');
   });
 
+  /** Reviews a run, closes the app, and starts a Keep that is cut off after the step `when`. */
+  async function interruptKeep(env, when, changes = [1, 2]) {
+    const { manager, id, run } = await review(env);
+    await manager.close();
+    const paths = runPaths(env.root, id);
+    await assert.rejects(keep({
+      paths, seal: JSON.parse(fs.readFileSync(paths.seal, 'utf8')), sealId: run.sealId, numbers: changes, destination: env.project,
+      onStep: (name) => { if (name === when) throw new Error('crash'); },
+    }), /crash/);
+    return { id, paths, sealId: run.sealId, original: path.join(paths.backup, '1', 'a.txt') };
+  }
+
+  test('a Finish that changes nothing leads back to the review, where other changes can be kept', async (t) => {
+    const env = await setUp(t);
+    const { id, sealId } = await interruptKeep(env, 'backed-up', [1]);
+    fs.writeFileSync(path.join(env.project, 'a.txt'), 'mine\n');
+    const { manager } = await env.open();
+    assert.equal(stateOf(manager), 'keeping');
+    const { written, conflicts } = await manager.keep(id, { sealId, changes: [] });
+    assert.deepEqual([written, conflicts.map((conflict) => conflict.path)], [[], ['a.txt']]);
+    const { run, backups } = manager.state();
+    assert.deepEqual([run.state, run.sealId, run.counts, backups], ['review', sealId, { added: 1, changed: 1 }, []]);
+    assert.equal(manager.changes(id, 0).changes.length, 2);
+    await manager.close();
+    const { manager: again } = await env.open();
+    assert.equal(stateOf(again), 'review', 'also after a restart');
+    assert.deepEqual((await again.keep(id, { sealId, changes: [2] })).written, ['new.txt']);
+    assert.equal(fs.readFileSync(path.join(env.project, 'a.txt'), 'utf8'), 'mine\n');
+  });
+
+  test('a Finish that only finds its own change edited ends the run, and the original is listed', async (t) => {
+    const env = await setUp(t);
+    const { id, sealId, original, paths } = await interruptKeep(env, 'placed', [1]);
+    fs.writeFileSync(path.join(env.project, 'a.txt'), 'mine\n');
+    const { manager } = await env.open();
+    assert.deepEqual((await manager.keep(id, { sealId, changes: [] })).written, []);
+    assert.equal(stateOf(manager), 'done', 'Discard would delete the only copy of the original');
+    await manager.discard(id);
+    assert.equal(fs.readFileSync(original, 'utf8'), 'one\n');
+    assert.deepEqual(manager.state().backups.map(({ folder }) => folder), [paths.backup]);
+  });
+
+  test('the copies stay when something could not be kept, and go when all was', async (t) => {
+    for (const edited of [true, false]) {
+      const env = await setUp(t);
+      const { id, sealId, paths } = await interruptKeep(env, 'journal');
+      // A folder without permissions must not stop the deletion.
+      if (process.platform !== 'win32') { fs.mkdirSync(path.join(paths.sealed, 'work', 'closed', 'in'), { recursive: true }); fs.chmodSync(path.join(paths.sealed, 'work', 'closed'), 0); }
+      if (edited) fs.writeFileSync(path.join(env.project, 'a.txt'), 'mine\n');
+      const { manager } = await env.open();
+      const { conflicts } = await manager.keep(id, { sealId, changes: [] });
+      await manager.close(); // waits for the deletion
+      assert.equal(conflicts.length, edited ? 1 : 0);
+      assert.deepEqual([paths.sealed, paths.blobs, paths.baseline].map((copy) => fs.existsSync(copy)), [edited, edited, edited]);
+    }
+  });
+
+  test('copies that cannot be deleted do not turn a Keep into a failure', posix, async (t) => {
+    const env = await setUp(t);
+    const { manager, id, run } = await review(env);
+    fs.chmodSync(path.join(env.root, 'runs'), 0o755); // the deletion refuses to work in a folder that others can open
+    assert.deepEqual((await manager.keep(id, { sealId: run.sealId, changes: [1, 2] })).conflicts, []);
+    await manager.close();
+    assert.equal(stateOf(manager), 'done');
+    assert.ok(fs.existsSync(runPaths(env.root, id).sealed), 'this test means nothing when it was deleted');
+  });
+
+  test('an interrupted Keep can be closed when its folder is gone, and only then', async (t) => {
+    let time = Date.now();
+    const now = () => time;
+    const env = await setUp(t, { now });
+    const { id, sealId, paths, original } = await interruptKeep(env, 'placed');
+    const { manager } = await env.open();
+    const offer = () => { const { destinationGone, backupFolder } = manager.state().run; return [destinationGone, backupFolder]; };
+    assert.deepEqual(offer(), [undefined, undefined]);
+    await assert.rejects(manager.endKeep(id), { code: 'busy' });
+    const away = `${env.project}-away`;
+    fs.renameSync(env.project, away);
+    assert.deepEqual(offer(), [env.project, paths.backup], 'noticed at once');
+    await assert.rejects(manager.keep(id, { sealId, changes: [] }), { code: 'failed', message: /no longer there/ });
+    await assert.rejects(manager.discard(id), { code: 'busy' });
+    fs.renameSync(away, env.project);
+    assert.deepEqual(offer(), [undefined, undefined], 'never offered while the folder is there');
+    await assert.rejects(manager.endKeep(id), { code: 'busy' });
+    assert.equal(stateOf(manager), 'keeping');
+    fs.renameSync(env.project, away);
+
+    const [result, same] = await Promise.all([manager.endKeep(id), manager.endKeep(id)]);
+    assert.deepEqual(result, { written: [], conflicts: [
+      { path: 'a.txt', reason: 'The app was interrupted at this file, so it may have been changed. The original is in the backup folder.' },
+      { path: 'new.txt', reason: 'It was not written, as far as the app knows.' },
+    ] });
+    assert.equal(same, result);
+    const { run, backups } = manager.state();
+    assert.deepEqual([run.state, run.backupFolder, run.destinationGone], ['done', paths.backup, env.project]);
+    assert.deepEqual(backups, [{ folder: paths.backup, project: env.project, deletedAt: time + 7 * DAY }]);
+    await assert.rejects(manager.endKeep(id), { code: 'busy' });
+    assert.equal(fs.existsSync(env.project), false);
+    await manager.close();
+    time += 7 * DAY - 1;
+    const { manager: later } = await env.open();
+    assert.deepEqual(later.state().backups, backups);
+    assert.equal(fs.readFileSync(original, 'utf8'), 'one\n');
+    await later.close();
+    time += 1;
+    const { manager: last } = await env.open();
+    assert.deepEqual([last.state().backups, env.runs()], [[], []]);
+  });
+
   test('a run whose end cannot be confirmed is stuck: nothing is read, nothing else starts, Stop tries again', async (t) => {
     const env = await setUp(t);
     let ended = false;
@@ -368,8 +543,35 @@ describe('the run manager', { concurrency: true }, () => {
     ended = true;
     await manager.stop(id);
     await follow(manager);
+    // Programs that went on after the command and were ended later can leave files that are cut off.
     const { state, ending, counts, problem } = manager.state().run;
-    assert.deepEqual({ state, ending, counts, problem }, { state: 'review', ending: 'exited', counts: { added: 1, changed: 1 }, problem: undefined });
+    assert.deepEqual({ state, ending, counts }, { state: 'review', ending: 'stopped', counts: { added: 1, changed: 1 } });
+    assert.match(problem, /may be cut off/);
+  });
+
+  test('a run whose last programs are ended only at the next start does not count as ended by itself', async (t) => {
+    const env = await setUp(t);
+    const { manager } = await env.open({ programs: [edit], confirm: () => false });
+    const { id } = await manager.start(env.request());
+    await follow(manager);
+    assert.equal(stateOf(manager), 'stuck');
+    await manager.close();
+    const { manager: again } = await env.open();
+    await follow(again, id);
+    const { state, ending, problem } = again.state().run;
+    assert.deepEqual([state, ending], ['review', 'interrupted']);
+    assert.match(problem, /may be cut off/);
+  });
+
+  test('a run whose last programs are ended at the second try does not count as ended by itself', async (t) => {
+    const env = await setUp(t);
+    let asked = 0;
+    const { manager } = await env.open({ programs: [edit], confirm: () => { asked += 1; return asked > 1; } });
+    await manager.start(env.request());
+    await follow(manager);
+    const { state, ending, problem } = manager.state().run;
+    assert.deepEqual([state, ending], ['review', undefined]);
+    assert.match(problem, /may be cut off/);
   });
 
   test('when nothing could be started, the run fails and its copy is gone', async (t) => {
@@ -401,13 +603,56 @@ describe('the run manager', { concurrency: true }, () => {
     assert.match(problem, /did not end in time/);
   });
 
-  test('when only the main command could not start, what the install changed can be reviewed', async (t) => {
+  test('when only the main command could not start, the page hears that, and what the install changed can be reviewed', async (t) => {
+    // The app notices it before the start, or the engine refuses.
+    for (const refusal of [
+      new EngineError('unavailable', 'No network.'),
+      () => ({ ending: 'runner-lost', exitCode: null, error: { kind: 'refused', message: 'No network.' } }),
+    ]) {
+      const env = await setUp(t);
+      const { manager } = await env.open({ programs: [edit, refusal] });
+      const { id } = await manager.start(env.request({ install: 'get' }));
+      await follow(manager);
+      const expected = { state: 'review', problem: 'No network. The main command did not run.', counts: { added: 1, changed: 1 }, ending: undefined };
+      const shown = ({ state, problem, counts, ending }) => ({ state, problem, counts, ending });
+      assert.deepEqual(shown(manager.state().run), expected);
+      await manager.close();
+      const { record } = runPaths(env.root, id);
+      for (const state of ['review', 'sealing']) { // the second as after a crash while the changes were collected
+        fs.writeFileSync(record, JSON.stringify({ ...JSON.parse(fs.readFileSync(record, 'utf8')), state }));
+        const { manager: again } = await env.open();
+        await follow(again, id);
+        assert.deepEqual(shown(again.state().run), expected, 'a restart does not invent another reason');
+        await again.close();
+      }
+    }
+  });
+
+  test('after an install that was stopped, the main command does not run, and the page hears that', async (t) => {
     const env = await setUp(t);
-    const { manager } = await env.open({ programs: [edit, new EngineError('unavailable', 'No network.')] });
-    await manager.start(env.request({ install: 'get' }));
+    for (const [result, ending] of [[{ ending: 'time', exitCode: null }, 'time'], [{ ending: 'memory', exitCode: 0 }, 'memory']]) {
+      const { manager, engine } = await env.open({ programs: [() => result] });
+      const { id } = await manager.start(env.request({ install: 'get' }));
+      await follow(manager);
+      const { run } = manager.state();
+      assert.deepEqual([run.state, run.ending, run.problem], ['review', ending, 'The main command did not run.']);
+      assert.equal(engine.starts.length, 1);
+      await manager.discard(id);
+      await manager.close();
+    }
+  });
+
+  test('a Stop that arrives while the start is prepared is in time', async (t) => {
+    const env = await setUp(t);
+    const engine = fakeEngine([]);
+    let manager;
+    // The marker is made after the first look at Stop, and before the last one.
+    ({ manager } = await env.open({ engine: { ...engine, newRef() { manager.stop(manager.state().run.id); return newRef(); } } }));
+    await manager.start(env.request());
     await follow(manager);
-    const { state, problem, counts, ending } = manager.state().run;
-    assert.deepEqual({ state, problem, counts, ending }, { state: 'review', problem: 'No network.', counts: { added: 1, changed: 1 }, ending: 'runner-lost' });
+    assert.equal(engine.starts.length, 0);
+    const { state, problem } = manager.state().run;
+    assert.deepEqual([state, problem], ['failed', 'You stopped the run before the program started.']);
   });
 
   test('when the marker cannot be saved, nothing starts', { skip: process.platform === 'win32' && 'needs POSIX files' }, async (t) => {
@@ -586,6 +831,83 @@ describe('the run manager', { concurrency: true }, () => {
     fs.truncateSync(path.join(work, 'sparse.bin'), mb * 1048576);
   }];
 
+  test('a higher limit is suggested only when that limit was the reason', async (t) => {
+    for (const [reason, expected, advice] of [
+      ['limit', /wrote more than its disk limit\. That is too much/, true], ['entries', /more than 250000 files and folders\. That is too much to review\.$/, false],
+      ['free-space', /less than 1 GB of free disk space\. The run left too much/, false], ['failed', /could not measure/, false],
+    ]) {
+      const env = await setUp(t);
+      let exceed;
+      const watchDisk = ({ onExceeded }) => { exceed = onExceeded; return { usedMb: () => 0, stop: () => {}, ready: Promise.resolve() }; };
+      const [fill] = sparse(LIMITS.diskMb + 1100);
+      const { run } = await review(env, { watchDisk, programs: [async (tools) => { fill(tools); exceed({ reason, usedMb: 1 }); await tools.stopped; }] });
+      assert.deepEqual([run.state, run.sealId, run.canRetry], ['review', undefined, false], reason);
+      assert.match(run.problem, expected);
+      assert.equal(/raise the limit/.test(run.problem), advice, reason);
+    }
+  });
+
+  test('a run that was stopped with less than 1 GB free can be reviewed, and with even less, once there is more', async (t) => {
+    const env = await setUp(t);
+    const lose = (freeMb) => [async ({ work, stopped }) => { edit({ work }); env.pretend({ freeMb }); assert.equal(await stopped, 'disk'); }];
+    env.pretend({ freeMb: 5000 });
+    const { manager, id, run } = await review(env, { programs: lose(700) }); // the real disk watch
+    assert.deepEqual([run.state, run.ending, run.counts, run.problem], ['review', 'disk', { added: 1, changed: 1 }, 'This computer has less than 1 GB of free disk space.']);
+    await manager.discard(id);
+    await manager.close();
+
+    env.pretend({ freeMb: 5000 });
+    const low = await review(env, { programs: lose(200) });
+    const { seal } = runPaths(env.root, low.id);
+    const isWaiting = () => {
+      const now = low.manager.state().run;
+      assert.deepEqual([now.state, now.sealId, now.canRetry, fs.existsSync(seal)], ['review', undefined, true, false]);
+      assert.match(now.problem, /could not be collected yet\. There is too little free disk space: 200 MB/);
+    };
+    isWaiting();
+    await low.manager.collect(low.id);
+    assert.equal(stateOf(low.manager), 'sealing');
+    await low.manager.collect(low.id); // a second click
+    await follow(low.manager);
+    isWaiting();
+    env.pretend({ freeMb: 300 });
+    await low.manager.collect(low.id);
+    const states = statesIn(await follow(low.manager)).filter((state, i, all) => state !== all[i - 1]);
+    assert.deepEqual(states.slice(-6), ['sealing', 'review', 'sealing', 'review', 'sealing', 'review'], 'the page can follow each try');
+    const { state, sealId, counts, problem, canRetry } = low.manager.state().run;
+    assert.deepEqual([state, counts, problem, canRetry], ['review', { added: 1, changed: 1 }, 'This computer has less than 1 GB of free disk space.', undefined]);
+    await assert.rejects(low.manager.collect(low.id), { code: 'busy' }, 'there is nothing left to collect');
+    assert.deepEqual((await low.manager.keep(low.id, { sealId, changes: [1] })).written, ['a.txt']);
+  });
+
+  test('the same on a disk that is really nearly full', { skip: process.platform !== 'darwin' && 'needs a macOS disk image', timeout: 120000 }, async (t) => {
+    const folder = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'sbx-disk-')));
+    const [image, mount] = [path.join(folder, 'disk.sparseimage'), path.join(folder, 'mount')];
+    const hdiutil = (...args) => execFileSync('hdiutil', [...args, '-quiet'], { timeout: 60000 });
+    fs.mkdirSync(mount);
+    // On this file system a file takes its space at once, but the image itself stays small.
+    hdiutil('create', '-size', '1300m', '-type', 'SPARSE', '-fs', 'HFS+', '-volname', 'SBXTEST', image);
+    hdiutil('attach', image, '-nobrowse', '-mountpoint', mount);
+    let env;
+    try {
+      env = await setUp(t, { parent: mount });
+      const free = () => { const disk = fs.statfsSync(mount); return (disk.bavail * disk.bsize) / MB; };
+      const filler = path.join(mount, 'filler');
+      const leave = (mb) => { fs.writeFileSync(filler, ''); fs.truncateSync(filler, Math.floor((free() - mb) * MB)); assert.ok(Math.abs(free() - mb) < 20, `${free()} MB are free`); };
+      const { manager, id, run } = await review(env, { programs: [async ({ work, stopped }) => { edit({ work }); leave(150); await stopped; }] });
+      assert.deepEqual([run.state, run.ending, run.sealId, run.canRetry], ['review', 'disk', undefined, true]);
+      leave(600); // still less than the 1 GB that stopped the run
+      await manager.collect(id);
+      await follow(manager);
+      const now = manager.state().run;
+      assert.deepEqual([now.state, now.counts], ['review', { added: 1, changed: 1 }], now.problem);
+    } finally {
+      await env?.cleanUp();
+      hdiutil('detach', mount, '-force');
+      fs.rmSync(folder, { recursive: true, force: true });
+    }
+  });
+
   test('a file that only looks huge does not fill the disk when the run is stored', async (t) => {
     const env = await setUp(t);
     const { run } = await review(env, { programs: sparse(LIMITS.diskMb + 1100) });
@@ -652,6 +974,42 @@ describe('the run manager', { concurrency: true }, () => {
       assert.equal(state, 'failed', text);
       assert.match(problem, expected);
       assert.deepEqual(env.runs(), []);
+    }
+  });
+
+  test('unpacking has a disk watch of its own', async (t) => {
+    const env = await setUp(t);
+    const watches = [];
+    const watchDisk = ({ limitMb, onExceeded }) => { watches.push({ limitMb, onExceeded }); return { usedMb: () => 0, stop: () => {}, ready: Promise.resolve() }; };
+    const { manager, engine } = await env.open({
+      watchDisk, fetch: archiveOf('x'), programs: [async ({ stopped }) => { watches[0]?.onExceeded({ reason: 'entries', usedMb: 1 }); await Promise.race([stopped, sleep(1000)]); }],
+    });
+    await manager.start(env.request(github));
+    await follow(manager);
+    assert.deepEqual(watches.map(({ limitMb }) => limitMb), [FILE_CAPS.bytes / MB], 'the project itself is not under the limit of the run');
+    assert.equal(engine.starts.length, 1);
+    const { state, problem } = manager.state().run;
+    assert.equal(state, 'failed');
+    assert.match(problem, /more than 250000 files/);
+  });
+
+  test('the reason why unpacking failed is still shown after a restart, and after another Stop', async (t) => {
+    for (const next of ['restart', 'stop']) {
+      const env = await setUp(t);
+      let ended = false;
+      const options = { fetch: archiveOf('x'), confirm: () => ended, programs: [() => ({ ending: 'runner-lost', exitCode: null, error: { kind: 'failed', message: 'The engine broke.' } })] };
+      let { manager } = await env.open(options);
+      const { id } = await manager.start(env.request(github));
+      await follow(manager);
+      assert.equal(stateOf(manager), 'stuck');
+      ended = true;
+      if (next === 'restart') {
+        await manager.close();
+        ({ manager } = await env.open(options));
+      } else await manager.stop(id);
+      await follow(manager);
+      const { state, problem } = manager.state().run;
+      assert.deepEqual([state, problem], ['failed', 'The project could not be unpacked. The engine broke.'], next);
     }
   });
 
@@ -775,6 +1133,82 @@ describe('the run manager', { concurrency: true }, () => {
     await follow(again);
   });
 
+  test('with a damaged or missing record, the user is told to save the originals before anything is deleted', async (t) => {
+    const damage = {
+      'after an interrupted Keep': { when: 'placed', text: '{"state":"runn' },
+      'before the first original was saved': { when: 'journal', text: '' },
+      'without a record': { when: 'placed' },
+    };
+    for (const [name, { when, text }] of Object.entries(damage)) {
+      const env = await setUp(t);
+      const { id, paths, original } = await interruptKeep(env, when);
+      if (text === undefined) fs.rmSync(paths.record);
+      else fs.writeFileSync(paths.record, text);
+      const { manager } = await env.open();
+      const { run } = manager.state();
+      assert.deepEqual([run.state, run.canRetry], ['stuck', false], name);
+      assert.match(run.problem, /damaged.*First save a copy.*only copy.*restart.*delete/);
+      assert.ok(run.problem.indexOf(paths.backup) < run.problem.indexOf('delete this folder'), 'the backup comes first');
+      await assert.rejects(manager.start(env.request()), { code: 'busy' });
+      await manager.stop(id);
+      assert.equal(stateOf(manager), 'stuck');
+      if (when === 'placed') assert.equal(fs.readFileSync(original, 'utf8'), 'one\n');
+    }
+  });
+
+  test('a finished Keep whose record is damaged also names its originals', async (t) => {
+    const env = await setUp(t);
+    const { manager, id, run } = await review(env);
+    await manager.keep(id, { sealId: run.sealId, changes: [1] });
+    await manager.close();
+    const { record, backup } = runPaths(env.root, id);
+    fs.writeFileSync(record, 'null');
+    const { manager: again } = await env.open();
+    assert.ok(again.state().run.problem.includes(`First save a copy of this folder in another place: ${backup}`), again.state().run.problem);
+  });
+
+  test('a record that only cannot be read is not called damaged, and Stop reads it again', notRoot, async (t) => {
+    for (const finished of [true, false]) {
+      const env = await setUp(t);
+      const { id, paths, sealId } = await interruptKeep(env, 'placed');
+      if (finished) {
+        const { manager } = await env.open();
+        await manager.keep(id, { sealId, changes: [] });
+        await manager.close();
+      }
+      fs.chmodSync(paths.record, 0);
+      const { manager } = await env.open();
+      const { run } = manager.state();
+      assert.deepEqual([run.state, run.canRetry], ['stuck', true]);
+      assert.match(run.problem, /could not read the record.*EACCES.*do not delete it/);
+      assert.doesNotMatch(run.problem, /damaged|delete this folder/);
+      assert.ok(run.problem.includes(paths.backup));
+      await assert.rejects(manager.start(env.request()), { code: 'busy' });
+      await Promise.all([manager.stop(id), manager.stop(id)]);
+      assert.equal(stateOf(manager), 'stuck');
+      fs.chmodSync(paths.record, 0o600);
+      const reading = follow(manager, id);
+      await manager.stop(id);
+      await reading;
+      assert.equal(stateOf(manager), finished ? 'done' : 'keeping');
+      if (finished) assert.deepEqual(manager.state().backups.map(({ folder }) => folder), [paths.backup]);
+      else assert.deepEqual((await manager.keep(id, { sealId, changes: [] })).conflicts, []);
+      await manager.start(env.request());
+      await follow(manager);
+    }
+  });
+
+  test('originals that cannot be looked at are treated as the only copies', notRoot, async (t) => {
+    const env = await setUp(t);
+    const { manager, id } = await review(env);
+    await manager.close();
+    const { record, backup } = runPaths(env.root, id);
+    fs.writeFileSync(record, '');
+    fs.chmodSync(backup, 0);
+    const { manager: again } = await env.open();
+    assert.ok(again.state().run.problem.includes(`First save a copy of this folder in another place: ${backup}`));
+  });
+
   test('a folder without a record is removed, because nothing was started in it', async (t) => {
     const env = await setUp(t);
     const paths = runPaths(env.root, '0123456789abcdef');
@@ -791,6 +1225,68 @@ describe('the run manager', { concurrency: true }, () => {
     fs.writeFileSync(path.join(env.root, 'self-test.json'), JSON.stringify({ runId: '0123456789abcdef', refs: [{ marker: 'damaged' }], homeFile: '' }));
     await env.open();
     assert.ok(fs.existsSync(paths.work));
+  });
+
+  test('every backup is listed until it is deleted: after the Keep, after the next run and after a restart', async (t) => {
+    const env = await setUp(t);
+    let time = Date.now();
+    const now = () => time;
+    const { manager, id, run } = await review(env, { now, programs: [edit, ({ work }) => write(work, { 'b.txt': 'changed too\n', 'other.txt': '' })] });
+    assert.deepEqual(manager.state().backups, []);
+    await manager.keep(id, { sealId: run.sealId, changes: [1] });
+    const first = { folder: runPaths(env.root, id).backup, project: env.project, deletedAt: time + 7 * DAY };
+    assert.deepEqual(manager.state().backups, [first]);
+    time += DAY;
+    const { id: next } = await manager.start(env.request());
+    await follow(manager);
+    assert.deepEqual([manager.state().run.id, manager.state().backups], [next, [first]]);
+    await manager.keep(next, { sealId: manager.state().run.sealId, changes: [1] });
+    const second = { folder: runPaths(env.root, next).backup, project: env.project, deletedAt: time + 7 * DAY };
+    assert.deepEqual(manager.state().backups, [second, first], 'the latest comes first');
+    await manager.close();
+    const { manager: again } = await env.open({ now });
+    assert.deepEqual([again.state().run, again.state().backups], [null, [second, first]]);
+    await again.close();
+    time = first.deletedAt;
+    const { manager: later } = await env.open({ now });
+    assert.deepEqual([later.state().backups, env.runs()], [[second], [next]]);
+    // A Keep that replaced nothing leaves nothing to list.
+    await later.close();
+    const { manager: last, id: third, run: added } = await review(env, { now, programs: [({ work }) => write(work, { 'third.txt': '3' })] });
+    await last.keep(third, { sealId: added.sealId, changes: [1] });
+    assert.deepEqual(last.state().backups, [second]);
+    time = second.deletedAt; // while the app goes on
+    for (const cleanUp of hourly) cleanUp();
+    await until(() => last.state().backups.length === 0, 'the backup is off the list');
+    await until(() => env.runs().length === 1, 'and deleted');
+  });
+
+  test('a Discard is on disk before anything is deleted, so it goes on after a crash', posix, async (t) => {
+    const env = await setUp(t);
+    const { manager, id } = await review(env);
+    const runs = path.join(env.root, 'runs');
+    fs.chmodSync(runs, 0o755); // the deletion refuses to work here, as if the app died before it
+    await assert.rejects(manager.discard(id), { code: 'unavailable' });
+    assert.equal(JSON.parse(fs.readFileSync(runPaths(env.root, id).record, 'utf8')).state, 'discarding');
+    await manager.close();
+    fs.chmodSync(runs, 0o700);
+    const { manager: again } = await env.open();
+    assert.deepEqual([again.state().run, env.runs()], [null, []]);
+  });
+
+  test('closing the app cuts sealing short, and the next start collects the changes', async (t) => {
+    const env = await setUp(t);
+    const many = ({ work }) => write(work, Object.fromEntries(Array.from({ length: 4000 }, (_, i) => [`n${i}`, `${i}`])));
+    const { manager } = await env.open({ programs: [many] });
+    const { id } = await manager.start(env.request());
+    const { seal, blobs } = runPaths(env.root, id);
+    await until(() => stateOf(manager) === 'sealing' && fs.readdirSync(blobs).length > 20, 'the app is sealing');
+    await manager.close();
+    assert.equal(fs.existsSync(seal), false, 'the seal was not finished');
+    const { manager: again } = await env.open();
+    await follow(again, id);
+    const { state, ending, counts } = again.state().run;
+    assert.deepEqual([state, ending, counts], ['review', 'exited', { added: 4000 }], 'the program had ended by itself, whatever the app did');
   });
 
   test('backups are deleted seven days after Keep, not before', async (t) => {

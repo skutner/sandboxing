@@ -48,11 +48,13 @@
       <div id="blocked-setup"></div>
       <p><button type="button" class="primary" data-check>Check again</button></p>
       <p class="hint" data-check-result role="status"></p>
+      <div data-backups hidden></div>
     </section>
 
     <section id="view-setup" aria-labelledby="setup-title" hidden>
       <h1 id="setup-title" tabindex="-1">Run a project in a sandbox</h1>
       <p>The program works on a copy of the project. You decide afterwards which changes reach your own folder.</p>
+      <div data-backups hidden></div>
 
       <form id="setup-form" novalidate>
         <h2 id="source-title">Project</h2>
@@ -184,6 +186,7 @@
       <p id="review-changed" class="notice caution" hidden>The files changed since you looked at them. This is the new list, and nothing is ticked.</p>
       <p id="review-cut" class="notice caution" hidden></p>
       <p id="review-problem" class="notice caution" hidden></p>
+      <p id="collect-block" class="line" hidden><button type="button" class="primary" id="collect">Collect the changes again</button> <span id="collect-error" class="error" role="alert"></span></p>
       <p id="review-intro">Nothing has reached your own folder yet. Tick the files to keep.</p>
       <form id="keep-form" novalidate>
         <section id="risky-block" class="risky" aria-labelledby="risky-title" hidden>
@@ -239,7 +242,7 @@
       <p id="result-backup" class="notice" hidden></p>
       <div id="result-lists"></div>
       <p id="result-error" class="error" role="alert"></p>
-      <p><button type="button" class="primary" id="again"></button></p>
+      <p class="line"><button type="button" class="primary" id="again"></button> <button type="button" id="end-keep" hidden>Close this run without finishing</button></p>
     </section>
   </main>
 
@@ -260,6 +263,16 @@
     <p class="line">
       <button type="button" id="confirm-cancel">Go back</button>
       <button type="button" class="stop" id="confirm-discard">Discard everything</button>
+    </p>
+  </dialog>
+
+  <dialog id="confirm-end" aria-labelledby="confirm-end-title" aria-describedby="confirm-end-text confirm-end-backup">
+    <h2 id="confirm-end-title">Close this run without finishing?</h2>
+    <p id="confirm-end-text">Do this only when the folder is gone for good. If you moved or renamed it, put it back instead. If it is on a disk that is not connected, connect the disk. Afterwards the changes that are not in the folder yet can no longer be kept from this run.</p>
+    <p id="confirm-end-backup"></p>
+    <p class="line">
+      <button type="button" id="confirm-end-cancel">Go back</button>
+      <button type="button" class="stop" id="confirm-end-go">Close this run</button>
     </p>
   </dialog>
 </body>

@@ -7,6 +7,7 @@
 //   stuck    Stop fails once          crash   fails before there is anything to review
 //   partial  Keep cannot write one file
 //   large    too many files to keep   many    1,500 changed files (huge: 250,000)
+//   full     the changes can be collected only at the second try
 //
 // File names, output and messages are hostile on purpose and are NOT cleaned here, so the tests
 // prove that the server cleans them.
@@ -132,8 +133,11 @@ function fakeDiff({ path, kind }) {
   return { kind: 'text', lines: lines.filter(({ type }) => !only || type === only), complete: true };
 }
 
-/** @param {{ scenario?: string, stepMs?: number, run?: object }} [options] `run` starts in the middle, as after a restart */
-export function createFakeManager({ scenario = 'ready', stepMs = 5, run: savedRun } = {}) {
+/**
+ * @param {{ scenario?: string, stepMs?: number, run?: object, backups?: object[] }} [options]
+ *   `run` starts in the middle, as after a restart
+ */
+export function createFakeManager({ scenario = 'ready', stepMs = 5, run: savedRun, backups = [] } = {}) {
   const capabilities = capabilitiesFor(scenario);
   const ranges = limitRanges({ freeDiskMb: 100000, memoryMb: 16384, cores: 8 });
   const calls = [];
@@ -161,9 +165,13 @@ export function createFakeManager({ scenario = 'ready', stepMs = 5, run: savedRu
   const inReview = (id) => {
     if (!['review', 'keeping', 'done'].includes(find(id).state)) throw new AppError('busy', 'This run has nothing to review yet.');
   };
-  const seal = (ending) => {
-    enter('sealing', { ending });
+  const seal = (ending, { again = false } = {}) => {
+    enter('sealing', { ending, problem: undefined, canRetry: undefined });
     const large = run.request.command.includes('large');
+    if (run.request.command.includes('full') && !again) {
+      enter('review', { problem: 'The changes could not be collected yet. There is too little free disk space: 200 MB.', canRetry: true });
+      return;
+    }
     const counts = Object.fromEntries(Object.entries(Object.groupBy(changes, ({ kind }) => kind)).map(([kind, items]) => [kind, items.length]));
     enter('review', large
       ? { problem: 'The program left more than 250,000 files, which is too many to review.' }
@@ -200,7 +208,7 @@ export function createFakeManager({ scenario = 'ready', stepMs = 5, run: savedRu
 
   return {
     calls,
-    state: () => ({ capabilities, ranges, defaults: DEFAULT_LIMITS, run }),
+    state: () => ({ capabilities, ranges, defaults: DEFAULT_LIMITS, run, backups: [...backups] }),
     async checkAgain() {
       calls.push(['checkAgain']);
       if (run && ACTIVE_STATES.includes(run.state)) throw new AppError('busy', 'Wait until the run has ended.');
@@ -237,8 +245,21 @@ export function createFakeManager({ scenario = 'ready', stepMs = 5, run: savedRu
       enter('stopping');
       await sleep(stepMs * 4);
       if (request.command.includes('stuck') && state !== 'stuck') {
-        enter('stuck', { problem: 'The app could not confirm that every process of this run has ended.' });
+        enter('stuck', { problem: 'The app could not confirm that every process of this run has ended.', canRetry: true });
       } else seal('stopped');
+    },
+    async collect(id) {
+      calls.push(['collect', id]);
+      if (!find(id).canRetry) throw new AppError('busy', 'The changes of this run are not waiting to be collected.');
+      enter('sealing');
+      sleep(stepMs * 4).then(() => seal(run.ending, { again: true }));
+    },
+    async endKeep(id) {
+      calls.push(['endKeep', id]);
+      if (!find(id).destinationGone) throw new AppError('busy', 'The folder is there again, so keeping the files can still be finished.');
+      await sleep(stepMs * 2);
+      enter('done');
+      return { written: ['src/index.js'], conflicts: [{ path: HOSTILE.direction, reason: 'It was not written.' }] };
     },
     async discard(id) {
       calls.push(['discard', id]);
@@ -281,11 +302,18 @@ export function createFakeManager({ scenario = 'ready', stepMs = 5, run: savedRu
       enter('keeping');
       await sleep(stepMs * 2);
       const paths = chosen.map(({ path }) => path);
-      kept = run.request.command.includes('partial')
+      const result = run.request.command.includes('partial')
         ? { written: paths.slice(1), conflicts: [{ path: paths[0], reason: 'This file changed in your folder after the run started.' }] }
         : { written: paths, conflicts: [] };
+      if (result.written.length === 0) {
+        enter('review'); // nothing was changed, so the review goes on
+        return result;
+      }
+      kept = result;
       const replaced = chosen.some(({ before }) => before !== null) && run.request.source.kind === 'folder';
-      enter('done', replaced ? { backupFolder: `/Users/someone/.sandboxing/runs/${id}/backup` } : {});
+      const folder = `/Users/someone/.sandboxing/runs/${id}/backup`;
+      if (replaced) backups.unshift({ folder, project: run.request.source.path, deletedAt: Date.now() + 7 * 24 * 60 * 60 * 1000 });
+      enter('done', replaced ? { backupFolder: folder } : {});
       return kept;
     },
   };

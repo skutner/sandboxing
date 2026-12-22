@@ -187,13 +187,15 @@ export function createApi({ manager }) {
     return paths;
   }
 
-  async function keep(id, choice) {
+  /** Runs `work`, which keeps files or ends a Keep, and answers with what reached the folder. */
+  async function keep(id, work) {
     const deleted = deletedPaths(id);
     keepsAtWork += 1;
     try {
-      const { written, conflicts } = await manager.keep(id, choice);
+      const { written, conflicts } = await work();
       if (written.length > 0) kept.add(id);
-      else if (conflicts.length > 0) {
+      else if (conflicts.length > 0 && manager.state().run?.state === 'review') {
+        // Only then is the folder as it was. After a crash a file can have been changed before.
         throw new AppError('conflict', 'Nothing was written, because some files are in the way or have changed.', { conflicts });
       }
       return { written, deleted: deleted && written.filter((name) => deleted.has(name)), conflicts };
@@ -210,11 +212,11 @@ export function createApi({ manager }) {
   async function call({ method, path: address, query, body, signal }) {
     const route = `${method} ${address}`;
     if (route === 'GET /api/state') {
-      const { capabilities, ranges, defaults, run } = manager.state();
+      const { capabilities, ranges, defaults, run, backups } = manager.state();
       // Setup commands can span lines, and come from the app itself.
       // The state "keeping" alone does not tell a Keep at work from one that was interrupted.
       const keeps = { atWork: keepsAtWork > 0, done: kept.has(run?.id) };
-      return { status: 200, body: { capabilities: inert(capabilities, visibleLines), ranges, defaults, run: inert(run), keeps } };
+      return { status: 200, body: { capabilities: inert(capabilities, visibleLines), ranges, defaults, run: inert(run), keeps, backups: inert(backups) } };
     }
     if (route === 'POST /api/capabilities/check') {
       onlyFields(body, []);
@@ -241,6 +243,15 @@ export function createApi({ manager }) {
       // Another tab may have kept files first. Then the user's folder is not as it was.
       return action === 'discard' ? { status: 202, body: { kept: kept.has(id) } } : accepted;
     }
+    if (task === 'POST collect') {
+      onlyFields(body, []);
+      await manager.collect(id);
+      return accepted;
+    }
+    if (task === 'POST end') {
+      onlyFields(body, []);
+      return { status: 200, body: inert(await keep(id, () => manager.endKeep(id))) };
+    }
     if (task === 'GET events') {
       const after = wholeNumber(query.get('after') ?? '0', 'after');
       if (manager.state().run?.id !== id) throw new AppError('not-found', 'There is no such run.');
@@ -259,7 +270,8 @@ export function createApi({ manager }) {
     if (task === 'POST keep') {
       const { run } = manager.state();
       if (run?.id !== id) throw new AppError('not-found', 'There is no such run.');
-      return { status: 200, body: inert(await keep(id, keepChoice(body, run))) };
+      const choice = keepChoice(body, run);
+      return { status: 200, body: inert(await keep(id, () => manager.keep(id, choice))) };
     }
     throw noSuchPage();
   }

@@ -25,13 +25,15 @@ import { copyIn, readBaseline } from '../workspace/copy-in.mjs';
 import { diffOf } from '../workspace/diff.mjs';
 import { startDiskWatch } from '../workspace/disk.mjs';
 import { explain, lstatOrNull, readJson } from '../workspace/files.mjs';
-import { finishKeep, keep } from '../workspace/keep.mjs';
+import { endKeep, finishKeep, isDestinationGone, keep } from '../workspace/keep.mjs';
 import { seal } from '../workspace/seal.mjs';
-import { checkIdentities, createRunFolders, installTools, lockBox, openStateRoot, removeRun } from '../workspace/state-root.mjs';
+import { checkIdentities, createRunFolders, installTools, lockBox, openStateRoot, removeCopies, removeRun } from '../workspace/state-root.mjs';
 import { createEventLog, createOutput, createRecord, listRuns, readRecord, takeLock } from './store.mjs';
 
 const MB = 1048576;
 const OVERSHOOT_MB = 1024;
+/** Sealing must work after a run was stopped with less than 1 GB free, so it may go further down. */
+const SEAL_FREE_MB = 256;
 const EXTRACT = fileURLToPath(new URL('../inside/extract.mjs', import.meta.url));
 const APP_VERSION = JSON.parse(fs.readFileSync(new URL('../../package.json', import.meta.url), 'utf8')).version;
 
@@ -46,6 +48,8 @@ const CHANGES_PER_PAGE = 500;
 const MAX_LISTED = 1000;
 
 const UNCONFIRMED = 'The app could not confirm that every program of this run has ended.';
+const LEFT_RUNNING = 'Some programs may have gone on after the command had ended, until the app ended them. Their files may be cut off.';
+const MAIN_MISSING = 'The main command did not run.';
 const DISK_PROBLEMS = {
   limit: 'The run wrote more than its disk limit.',
   entries: `The run made more than ${FILE_CAPS.entries} files and folders.`,
@@ -53,6 +57,8 @@ const DISK_PROBLEMS = {
   hidden: 'The run made folders that the app could not measure.',
   failed: 'The app could not measure how much the run wrote.',
 };
+
+const END = 'end'; // stands for endKeep() where Keep is remembered by what was chosen
 
 const busy = (message) => new AppError('busy', message);
 const badRequest = (field, message) => new AppError('bad-request', message, { field });
@@ -83,6 +89,9 @@ const nothingWorks = (error) => ({
   npmAvailable: false,
   computer: { platform: process.platform, engine: 'MXC', engineVersion: '' },
 });
+
+/** True when `backup` holds something. When it cannot be opened, it may hold the only copy of a file. */
+const hasOriginals = ({ backup }) => fs.promises.readdir(backup).then((names) => names.length > 0, (error) => error.code !== 'ENOENT');
 
 /**
  * Reads what extract.mjs reported. The archive was hostile and may have taken over the script,
@@ -135,6 +144,8 @@ export async function openManager({
   let capabilities;
   let current = null; // the run that the page shows
   const waiting = []; // more unfinished runs, which only a damaged disk or an older app can leave
+  const backups = new Map(); // by run: what state() lists
+  let selfTestEnded = false; // the last self-test of an earlier app
   let starting = false;
   let checking;
   let closing;
@@ -163,7 +174,9 @@ export async function openManager({
       watch: undefined,
       seal: undefined,
       keeping: undefined,
+      unfinished: undefined, // what the journal of an interrupted Keep says: { destination, isNew, hasBackup }
       discarding: undefined,
+      unknown: undefined, // 'damaged' or 'unreadable' when the record tells nothing
     };
   }
 
@@ -187,13 +200,31 @@ export async function openManager({
   /** True once a program may have changed the run's files. Before that there is nothing to review. */
   const hasRun = ({ data }) => data.phase === 'install' || data.phase === 'run';
 
-  function viewOf({ data, paths }) {
-    const { id, state, ending, exitCode, request, startedAt, skipped, unread = [], heldBack, sealId, counts, hasBackup } = data;
-    const problem = state === 'stuck' ? data.stuck ?? UNCONFIRMED : data.sealProblem ?? data.problem;
+  /** What went wrong, in one text. The phase tells whether the main command was ever started. */
+  function problemIn({ state, stuck, sealProblem, problem, request, phase, ending }) {
+    if (state === 'stuck') return stuck ?? UNCONFIRMED;
+    const missing = ['review', 'keeping', 'done'].includes(state) && request.install !== undefined && phase === 'install'
+      && ending !== 'install-failed'; // those words say it already
+    return [sealProblem ?? problem, missing && MAIN_MISSING].filter(Boolean).join(' ') || undefined;
+  }
+
+  function viewOf({ data, paths, keeping, unfinished, unknown }) {
+    const { id, state, ending, exitCode, request, startedAt, skipped, unread = [], heldBack, sealId, counts } = data;
+    // Asked anew each time: the folder can come back, and then the Keep can be finished.
+    const gone = state === 'keeping' && !keeping && unfinished !== undefined && isDestinationGone(unfinished);
+    const hasBackup = state === 'done' ? data.hasBackup : gone && unfinished.hasBackup;
     return {
-      id, state, ending, exitCode, request, startedAt, skipped: [...skipped, ...unread], heldBack, sealId, counts, problem,
-      ...(state === 'done' && hasBackup && { backupFolder: paths.backup }),
+      id, state, ending, exitCode, request, startedAt, skipped: [...skipped, ...unread], heldBack, sealId, counts, problem: problemIn(data),
+      ...(hasBackup && { backupFolder: paths.backup }),
+      ...((gone || data.destinationGone) && { destinationGone: data.destinationGone ?? unfinished.destination }),
+      ...(state === 'stuck' && { canRetry: unknown !== 'damaged' }),
+      ...(state === 'review' && !sealId && { canRetry: data.canCollect === true }),
     };
+  }
+
+  /** Lists the originals of a finished Keep, until they are deleted. */
+  function listBackup({ data, paths }) {
+    backups.set(data.id, { folder: paths.backup, project: data.folder ?? data.request.source.url, deletedAt: data.finishedAt + KEEP_BACKUPS_MS });
   }
 
   function find(id) {
@@ -259,7 +290,7 @@ export async function openManager({
     run.runner = undefined;
     run.using = undefined;
     if (['refused', 'unavailable'].includes(result.error?.kind)) data.phase = phaseBefore; // the engine did not let it start
-    if (phase !== 'extract') Object.assign(data, { ending: result.ending, exitCode: result.exitCode ?? undefined });
+    else if (phase !== 'extract') Object.assign(data, { ending: result.ending, exitCode: result.exitCode ?? undefined });
     if (result.confirmed) forget(); // otherwise finish() tries again
     return result;
   }
@@ -315,7 +346,9 @@ export async function openManager({
     });
     stopWatch(run);
     requireGoingOn(run);
-    if (!result.confirmed) throw new AppError('failed', 'The project could not be unpacked.'); // its files are not read then
+    if (!result.confirmed) { // its files are not read then
+      throw new AppError('failed', ['The project could not be unpacked.', result.error?.message].filter(Boolean).join(' '));
+    }
     const unpacked = readExtraction(Buffer.from(text, 'latin1').toString('utf8'), result);
     await checkIdentities(paths, data.identities);
     const { skipped } = await readBaseline({ paths, signal, caps, maxBytes: mostBytes(run, unpacked.bytes) });
@@ -326,12 +359,16 @@ export async function openManager({
   /**
    * How much storing a run may write. A sparse file takes no space until it is read, so this has
    * to be bounded. The margin lets the user review a run that went over its limit between two
-   * counts. Sealing also stops while 1 GB is still free.
+   * counts.
    */
   const mostBytes = ({ data }, original) => Math.min(caps.bytes, original + (data.request.limits.diskMb + OVERSHOOT_MB) * MB);
 
   async function startWatch(run, limitMb) {
-    run.watch = watchDisk({ paths: run.paths, limitMb, onExceeded: ({ reason }) => ask(run, 'disk', DISK_PROBLEMS[reason]) });
+    const onExceeded = ({ reason }) => {
+      if (!run.data.asked) run.data.diskReason = reason;
+      ask(run, 'disk', DISK_PROBLEMS[reason]);
+    };
+    run.watch = watchDisk({ paths: run.paths, limitMb, onExceeded });
     run.usageTimer = setInterval(() => run.log.add({ type: 'usage', ...run.using, diskMb: Math.round(run.watch.usedMb()) }), USAGE_EVERY_MS);
     await run.watch.ready;
   }
@@ -354,11 +391,15 @@ export async function openManager({
         return;
       }
       Object.assign(run.data, { ending: undefined, exitCode: undefined }); // those were about the install
-      if (!confirmed) throw new AppError('failed', 'Programs of the install command did not end in time, so the main command did not start.');
+      if (!confirmed) throw new AppError('failed', 'Programs of the install command did not end in time.');
     }
     requireGoingOn(run);
     enter(run, 'running');
-    await runCommand(run, 'run', { command, network, readable: run.data.readable });
+    const { ending, confirmed } = await runCommand(run, 'run', { command, network, readable: run.data.readable });
+    if (ending !== 'exited' || confirmed) return;
+    // Something of it may still write, and is ended later. The page ticks files only after `exited`.
+    run.data.ending = undefined;
+    run.data.problem ??= LEFT_RUNNING;
   }
 
   /** The whole way of a run. Never rejects. */
@@ -367,10 +408,8 @@ export async function openManager({
       await (run.data.request.source.kind === 'github' ? prepareGitHub(run) : prepareFolder(run));
       await play(run);
     } catch (error) {
-      if (!run.data.asked) {
-        run.data.problem ??= problemOf(error);
-        if (hasRun(run)) run.data.ending ??= 'runner-lost';
-      }
+      // `ending` stays empty when the main command could not start: no program ended for a reason.
+      if (!run.data.asked) run.data.problem ??= problemOf(error);
     }
     await finish(run);
   }
@@ -404,7 +443,8 @@ export async function openManager({
       stopped: 'You stopped the run before the program started.',
       interrupted: 'The app ended before the program started.',
     }[run.data.asked];
-    const problem = why ?? run.data.problem ?? 'The program did not start.';
+    // A saved problem came first: it is the reason why the run was ending when that happened.
+    const problem = run.data.problem ?? why ?? 'The program did not start.';
     try {
       await run.record.remove();
       show(run, 'failed', { problem });
@@ -413,15 +453,23 @@ export async function openManager({
     }
   }
 
-  /** Turns the run's files into the list of changes. Repeats safely after a crash. */
+  /** Why there is too much to review. Raising a limit helps only when that limit was the reason. */
+  function tooLargeProblem({ ending, diskReason, problem }) {
+    const stopped = ending === 'disk' ? `${problem} ` : '';
+    if (stopped && diskReason === 'limit') return `${stopped}That is too much to review. To keep the result of such a run, raise the limit and run it again.`;
+    if (stopped && diskReason === 'entries') return `${stopped}That is too much to review.`;
+    return `${stopped}The run left too much to review: more than ${caps.entries} files and folders, ${caps.depth} levels of folders, ${Math.round(caps.bytes / 1024 ** 3)} GB, or its disk limit.`;
+  }
+
+  /** Turns the run's files into the list of changes. Repeats safely after a crash or an error. */
   async function collect(run) {
     const { data, paths } = run;
-    data.ending ??= data.asked ?? 'interrupted';
+    data.ending ??= data.asked;
     if (closing) {
       await run.record.save().catch(() => {});
       return; // the next start of the app collects them
     }
-    await enter(run, 'sealing', { sealProblem: undefined });
+    await enter(run, 'sealing', { sealProblem: undefined, canCollect: undefined });
     if ((await lstatOrNull(paths.sealed)) === null) {
       try {
         await checkIdentities(paths, data.identities);
@@ -437,20 +485,19 @@ export async function openManager({
       if (baseline === null) throw new AppError('failed', 'The list of the original files is missing.');
       const original = baseline.files.reduce((sum, file) => sum + file.size, 0);
       run.seal = await seal({
-        paths, identities: data.identities, baseline, sourceKind: data.request.source.kind, signal: shutdown.signal, caps, maxBytes: mostBytes(run, original),
+        paths, identities: data.identities, baseline, sourceKind: data.request.source.kind, signal: shutdown.signal, caps,
+        maxBytes: mostBytes(run, original), minFreeMb: SEAL_FREE_MB,
       });
     } catch (error) {
       if (closing) return;
-      await enter(run, 'review', { sealId: undefined, sealProblem: `The changes could not be collected. ${problemOf(error)} Start the app again to try once more. The files are in ${visible(paths.run)}.` });
+      await enter(run, 'review', {
+        sealId: undefined, canCollect: true, sealProblem: `The changes could not be collected yet. ${problemOf(error)} Until then the files stay in ${visible(paths.run)}.`,
+      });
       return;
     }
     const { sealId, changes, skipped, tooLarge } = run.seal;
     if (tooLarge) {
-      await enter(run, 'review', {
-        sealProblem: data.ending === 'disk'
-          ? `${data.problem ?? DISK_PROBLEMS.limit} That is too much to review. To keep the result of such a run, raise the limit and run it again.`
-          : `The run left too much to review: more than ${caps.entries} files and folders, ${caps.depth} levels of folders, ${Math.round(caps.bytes / 1024 ** 3)} GB, or its disk limit.`,
-      });
+      await enter(run, 'review', { sealProblem: tooLargeProblem(data) });
       return;
     }
     const counts = {};
@@ -565,41 +612,53 @@ export async function openManager({
   }
 
   /** Where the journal of Keep says that the run is. */
-  async function stateAfterKeep({ paths }) {
+  async function stateAfterKeep(run) {
+    const { paths } = run;
     const journal = await readJson(paths.journal).catch(() => ({})); // damaged: Finish will say so
+    run.unfinished = undefined;
     if (journal === null) return 'review'; // nothing was written
-    return journal.state === 'done' ? 'done' : 'keeping';
+    if (journal.state === 'done') return 'done';
+    const { destination, isNew } = journal;
+    if (typeof destination === 'string') run.unfinished = { destination, isNew, hasBackup: await hasOriginals(paths) };
+    return 'keeping';
   }
 
-  async function writeChanges(run, { sealId, changes, destination }) {
+  /** Does something with a Keep, and then takes the state of the run from the journal. */
+  async function writeChanges(run, work) {
     const { paths, data } = run;
     const before = data.state;
     if (before === 'review') await enter(run, 'keeping');
     let result;
     try {
-      // After an interrupted Keep, an empty list means: finish what was chosen then.
-      result = changes.length === 0 && before !== 'review'
-        ? await finishKeep({ paths })
-        : await keep({ paths, seal: run.seal, sealId, numbers: changes, destination });
+      result = await work();
       return result;
     } finally {
       if (before !== 'done') {
         const state = await stateAfterKeep(run);
-        if (state !== 'done') {
-          await enter(run, state);
+        if (state === 'done') {
+          await enter(run, 'done', { finishedAt: now(), hasBackup: await hasOriginals(paths) });
+          if (data.hasBackup) listBackup(run);
+          // Nothing can be kept from this run any more. What could not be written stays with the
+          // backups, and so does a copy that resists: the changes themselves are kept.
+          if (result?.conflicts.length === 0) track(removeCopies(paths)).catch(() => {});
+        } else if (state === 'review' && before === 'keeping') {
+          await finish(run); // after a restart only the seal on disk has the list of changes
         } else {
-          const hasBackup = (await fs.promises.readdir(paths.backup).catch(() => [])).length > 0;
-          await enter(run, 'done', { finishedAt: now(), hasBackup });
-          // Nothing can be kept from this run any more. What could not be written stays with the backups.
-          if (result?.conflicts.length === 0) track(removeCopies(paths));
+          await enter(run, state);
         }
       }
     }
   }
 
-  /** Frees the space of a kept run. Whatever resists goes with the backups. */
-  async function removeCopies({ box, sealed, blobs, input, baseline }) {
-    for (const part of [box, sealed, blobs, input, baseline]) await fs.promises.rm(part, { recursive: true, force: true }).catch(() => {});
+  /** One at a time. A second click, or Finish while it still works, gets the same answer. */
+  async function keepOnce(run, key, work) {
+    const result = track(writeChanges(run, work));
+    run.keeping = { key, result };
+    try {
+      return await result;
+    } finally {
+      run.keeping = undefined;
+    }
   }
 
   /** Deletes finished runs, with their backups, after seven days. */
@@ -609,6 +668,7 @@ export async function openManager({
       const data = await readRecord(paths).catch(() => null);
       if (data?.state !== 'done' || !(now() - data.finishedAt >= KEEP_BACKUPS_MS)) continue;
       if (current?.data.id === id) current = null;
+      backups.delete(id); // even if a part of it stays for now
       await removeRun(paths).catch(() => {}); // tried again later
     }
   }
@@ -616,43 +676,78 @@ export async function openManager({
   // -------------------------------------------------------------------------
   // Recovery
 
-  /** Brings one saved run into a state that the page can show, or returns null when it is over. */
-  async function recover(id, selfTestEnded) {
+  /**
+   * A run whose record tells nothing. Without the markers nobody can tell whether its programs
+   * still run, so it blocks other runs, and nothing of it is changed. The folder can hold the only
+   * copy of a file, so the user hears that before anything about deleting.
+   */
+  async function showUnknown(run, error) {
+    const { paths } = run;
+    const [folder, backup, record] = [paths.run, paths.backup, paths.record].map((name) => visible(name));
+    const kept = (await lstatOrNull(paths.journal).catch(() => true)) !== null || (await hasOriginals(paths));
+    run.unknown = error instanceof AppError ? 'damaged' : 'unreadable';
+    const originals = 'It can hold the only copy of files that were replaced or deleted in your project.';
+    show(run, 'stuck', {
+      stuck: run.unknown === 'unreadable'
+        ? `The app could not read the record of an earlier run, so it cannot find its programs. ${problemOf(error)} The run itself may be fine, so do not delete it. Make sure that you can read ${record}, then try again.${kept ? ` The folder ${backup} is part of it. ${originals}` : ''}`
+        : `The record of an earlier run is damaged, so the app cannot find its programs. ${kept
+          ? `First save a copy of this folder in another place: ${backup}. ${originals} Then`
+          : 'What the run made is only in its folder, so first save what you still need. Then'} restart the computer, and after that delete this folder: ${folder}`,
+    });
+    return run;
+  }
+
+  /**
+   * Brings one saved run into a state that the page can show, or returns null when it is over.
+   * @param {string} id
+   * @param {object} [run] an unknown run whose record is read once more
+   */
+  async function recover(id, run) {
     const paths = runPaths(root, id);
+    if (!run) {
+      const request = { source: { kind: 'folder', path: paths.run }, command: '(unknown)', network: false, readable: [], limits: DEFAULT_LIMITS, acknowledged: [] };
+      run = makeRun(paths, { request, state: 'stuck', refs: [], startedAt: now(), skipped: [], heldBack: [] });
+      run.record.save = async () => {}; // it must never replace the record on disk
+    }
     let data;
     try {
       data = await readRecord(paths);
-    } catch {
-      // Without the markers nobody can tell whether its programs still run.
-      const request = { source: { kind: 'folder', path: paths.run }, command: '(unknown)', network: false, readable: [], limits: DEFAULT_LIMITS, acknowledged: [] };
-      const run = makeRun(paths, { request, state: 'stuck', refs: [], startedAt: now(), skipped: [], heldBack: [], damaged: true });
-      show(run, 'stuck', { stuck: `The record of an earlier run is damaged, so the app cannot find its programs. Restart the computer, then delete this folder: ${visible(paths.run)}` });
-      return run;
+      // Nobody but the user can have removed it, because the app deletes it last.
+      if (data === null && (await hasOriginals(paths))) throw new AppError('failed', 'The record of this run is missing.');
+    } catch (error) {
+      return showUnknown(run, error);
     }
     if (data === null) {
       // The record is written before anything starts and deleted last. Only the self-test has none.
       if (selfTestEnded) await removeRun(paths).catch(() => {});
       return null;
     }
-    const run = makeRun(paths, data);
-    if (data.state === 'done') return null;
+    Object.assign(run, { data, record: createRecord(paths, data), unknown: undefined });
+    if (data.state === 'done') {
+      if (await hasOriginals(paths)) listBackup(run);
+      return null;
+    }
     if (data.state === 'failed') {
       show(run, 'failed');
       return run;
     }
     if (data.state === 'discarding') return deleteRun(run).then(() => null, () => run);
     if (data.state === 'review' || data.state === 'keeping') {
-      if ((await stateAfterKeep(run)) === 'review') {
-        await collect(run); // finds the seal that is there
-      } else {
+      if ((await stateAfterKeep(run)) !== 'review') {
         // The journal has everything that Finish needs, and Finish shows what was written.
         run.seal = await readJson(paths.seal).catch(() => undefined);
         await enter(run, 'keeping');
+      } else if ((await lstatOrNull(paths.seal).catch(() => null)) !== null) {
+        await finish(run); // finds the seal that is there
+      } else {
+        show(run, 'sealing');
+        track(finish(run)); // can take long, and closing the app can end it
       }
       return run;
     }
-    data.asked ??= 'interrupted';
-    show(run, 'stopping');
+    // While it was sealing, the programs had ended already, for a reason that is saved.
+    if (data.state !== 'sealing') data.asked ??= 'interrupted';
+    show(run, 'stopping', { stuck: undefined });
     if (!(await confirmEnd(run))) return run;
     if (hasRun(run)) track(finish(run)); // the processes are gone; collecting can take long
     else await finish(run);
@@ -660,10 +755,10 @@ export async function openManager({
   }
 
   async function recoverAll() {
-    const selfTestEnded = await recoverSelfTest(root);
+    selfTestEnded = await recoverSelfTest(root);
     await removeOldBackups();
     const runs = [];
-    for (const id of listRuns(root)) runs.push(await recover(id, selfTestEnded));
+    for (const id of listRuns(root)) runs.push(await recover(id));
     // A run that may still have processes comes first. `start` lets nothing pass before the rest.
     const rank = ({ data: { state } }) => ['stuck', 'stopping', 'sealing', 'keeping', 'review', 'failed'].indexOf(state);
     const found = runs.filter(Boolean).sort((a, b) => rank(a) - rank(b) || b.data.startedAt - a.data.startedAt);
@@ -705,7 +800,7 @@ export async function openManager({
       const ranges = rangesNow();
       const defaults = Object.fromEntries(Object.entries(DEFAULT_LIMITS)
         .map(([name, value]) => [name, Math.min(ranges[name].max, Math.max(ranges[name].min, value))]));
-      return { capabilities, ranges, defaults, run: current && viewOf(current) };
+      return { capabilities, ranges, defaults, run: current && viewOf(current), backups: [...backups.values()].sort((a, b) => b.deletedAt - a.deletedAt) };
     },
 
     async checkAgain() {
@@ -738,11 +833,22 @@ export async function openManager({
       if (['preparing', 'installing', 'running'].includes(state)) ask(run, 'stopped');
       if (state !== 'stuck') return; // it is ending already, or over
       requireOpen();
-      if (run.data.damaged) {
-        if ((await lstatOrNull(run.paths.run)) === null) show(run, 'done');
+      if (run.unknown) {
+        show(run, 'stopping'); // so that only one of two clicks reads it again
+        if ((await track(recover(id, run))) === null) show(run, 'done');
         return;
       }
+      run.data.asked ??= 'stopped';
       enter(run, 'stopping', { stuck: undefined });
+      track(finish(run));
+    },
+
+    async collect(id) {
+      const run = find(id);
+      if (run.data.state === 'sealing') return;
+      if (run.data.state !== 'review' || !run.data.canCollect) throw busy('The changes of this run are not waiting to be collected.');
+      requireOpen();
+      show(run, 'sealing');
       track(finish(run));
     },
 
@@ -808,19 +914,28 @@ export async function openManager({
       }
       const key = JSON.stringify([changes.toSorted((a, b) => a - b), target]);
       if (run.keeping) {
-        // A second click, or Finish while it still works, gets the same answer.
-        if (changes.length > 0 && run.keeping.key !== key) throw busy('Other files from this run are being kept right now.');
+        if (run.keeping.key === END || (changes.length > 0 && run.keeping.key !== key)) throw busy('Other files from this run are being kept right now.');
         return run.keeping.result;
       }
       if (changes.length > 0 && !run.seal) throw busy('Finish what was chosen before the app ended first.');
       requireOpen();
-      const result = track(writeChanges(run, { sealId, changes, destination: target }));
-      run.keeping = { key, result };
-      try {
-        return await result;
-      } finally {
-        run.keeping = undefined;
-      }
+      // After an interrupted Keep, an empty list means: finish what was chosen then.
+      const finishes = changes.length === 0 && data.state !== 'review';
+      return keepOnce(run, key, () => (finishes
+        ? finishKeep({ paths: run.paths })
+        : keep({ paths: run.paths, seal: run.seal, sealId, numbers: changes, destination: target })));
+    },
+
+    async endKeep(id) {
+      const run = find(id);
+      if (run.keeping?.key === END) return run.keeping.result;
+      if (run.data.state !== 'keeping' || run.keeping) throw busy('This run has no interrupted Keep that could be ended.');
+      requireOpen();
+      return keepOnce(run, END, async () => {
+        const result = await endKeep({ paths: run.paths }); // looks for the folder once more
+        run.data.destinationGone = run.unfinished?.destination;
+        return result;
+      });
     },
 
     /** Ends the run, waits until everything is safe on disk, and lets another app start. */

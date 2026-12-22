@@ -120,6 +120,8 @@ h1:focus-visible, h2:focus-visible { outline: none; }
 .key dd { margin: 0; }
 
 .notice { border: 1px solid var(--rule); border-radius: 4px; background: var(--sheet); padding: 0.75rem 1rem; margin: 1rem 0; max-width: none; }
+[data-backups] { border: 1px solid var(--rule); border-radius: 4px; background: var(--sheet); padding: 1rem 1.1rem 0.25rem; margin: 1.5rem 0; }
+[data-backups] h2 { margin-top: 0; }
 .caution { border-color: var(--caution); background: var(--caution-back); }
 .more { display: block; margin-top: 0.25rem; color: inherit; }
 .problems { list-style: none; padding: 0; }

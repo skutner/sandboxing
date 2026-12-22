@@ -24,7 +24,7 @@ const ENDING_WORDS = {
   time: 'The run was stopped because it reached the time limit.',
   memory: 'The run was stopped because it reached the memory limit.',
   processes: 'The run was stopped because it reached the limit for processes.',
-  disk: 'The run was stopped because it reached the disk limit.',
+  disk: 'The app stopped the run to protect your disk.', // the problem says which limit it was
   'runner-lost': 'The part of the app that watches the run ended unexpectedly.',
   interrupted: 'The app was closed during the run.',
 };
@@ -235,6 +235,7 @@ export function openPage({ document, fetch, sessionStorage, navigator, scrollTo,
     if (busy) return;
     const { capabilities, run } = state;
     fillCapabilities();
+    fillBackups();
     if (run && run.id !== dismissed) {
       if (['preparing', 'installing', 'running', 'stopping', 'sealing', 'stuck', 'discarding'].includes(run.state)) {
         renderRun(run);
@@ -276,6 +277,7 @@ export function openPage({ document, fetch, sessionStorage, navigator, scrollTo,
     $('result-error').textContent = problem?.message ?? '';
     $('again').textContent = button;
     $('again').onclick = action;
+    show('end-keep', false);
     go('result', title);
   }
 
@@ -291,6 +293,14 @@ export function openPage({ document, fetch, sessionStorage, navigator, scrollTo,
     const gone = new Set(deleted);
     const named = (paths) => paths.map((path) => ({ path }));
     const kept = named(written.filter((path) => !gone.has(path)));
+    if (written.length === 0) {
+      renderResult({
+        title: 'The changes could not be completed',
+        text: 'The app was interrupted after it had begun to change your folder, and the files below have changed again since. It left them as they are.',
+        lists: [{ title: 'Not kept', items: conflicts }],
+      });
+      return;
+    }
     const parts = deleted ? [kept.length > 0 && `${files(kept.length)} written`, gone.size > 0 && `${files(gone.size)} deleted`].filter(Boolean) : [`${files(written.length)} written or deleted`];
     renderResult({
       title: conflicts.length > 0 ? 'Only some of the changes are in your folder' : 'The changes are in your folder',
@@ -309,7 +319,7 @@ export function openPage({ document, fetch, sessionStorage, navigator, scrollTo,
     const kept = state.keeps.done || run.backupFolder;
     renderResult({
       title: 'This run is finished',
-      text: kept ? 'Files from it were kept before, perhaps in another tab. They stay in your folder.' : 'It was discarded before, perhaps in another tab. Nothing from it was kept.',
+      text: run.destinationGone ? `It was closed before all chosen files were kept, because the folder was gone: ${run.destinationGone}.` : kept ? 'Files from it were kept before, perhaps in another tab. They stay in your folder.' : 'It was discarded before, perhaps in another tab. Nothing from it was kept.',
       problem,
     });
   }
@@ -317,6 +327,25 @@ export function openPage({ document, fetch, sessionStorage, navigator, scrollTo,
   function renderKeepAtWork() {
     renderResult({ title: 'Keeping the files', text: 'The app is writing the chosen files to your folder. Another tab may have started this.', button: 'Look again', action: () => refresh().catch(offline) });
     lookAgainSoon();
+  }
+
+  /** Where the originals of replaced and deleted files are, on the page where a run is set up. */
+  function fillBackups() {
+    const time = (at) => new Date(at).toLocaleString('en', { dateStyle: 'long', timeStyle: 'short' });
+    const path = (text) => el('span', { className: 'path' }, text);
+    const item = ({ folder, project, deletedAt }) => el('li', {},
+      el('p', {}, 'Project: ', path(project)), el('p', {}, 'Originals: ', path(folder)), el('p', { className: 'hint' }, `The app deletes them on ${time(deletedAt)}.`));
+    const list = (items) => el('ul', { className: 'problems' }, ...items.map(item));
+    const [latest, older] = [state.backups.slice(0, 3), state.backups.slice(3)];
+    for (const box of document.querySelectorAll('[data-backups]')) {
+      box.hidden = latest.length === 0;
+      box.replaceChildren(...(latest.length === 0 ? [] : [
+        el('h2', {}, 'Originals of files that you replaced or deleted'),
+        el('p', {}, 'The app saves the old files before it keeps changes. To get one back, copy it from the folder below. Each file is in a numbered folder of its own.'),
+        list(latest),
+        ...(older.length > 0 ? [el('details', {}, el('summary', {}, `Show ${number(older.length)} more`), list(older))] : []),
+      ]));
+    }
   }
 
   let looking = false;
@@ -744,9 +773,10 @@ export function openPage({ document, fetch, sessionStorage, navigator, scrollTo,
     $('run-source').textContent = sourceText(run.request);
     $('run-command').textContent = run.request.command;
     $('run-network').textContent = run.state === 'installing' ? 'On, for the install command' : run.request.network ? 'On' : 'Off';
-    $('run-problem').textContent = `${run.problem ?? ''} Parts of the program may still be running. Try to stop it again. If that does not help, restart the computer.`;
+    // Without a record another try cannot end anything. The problem then says what to do.
+    $('run-problem').textContent = `${run.problem ?? ''}${run.canRetry ? ' Parts of the program may still be running. Try to stop it again. If that does not help, restart the computer.' : ''}`;
     show('run-problem', run.state === 'stuck');
-    $('stop').textContent = { stuck: 'Try to stop again', stopping: 'Stopping' }[run.state] ?? 'Stop';
+    $('stop').textContent = { stuck: run.canRetry ? 'Try to stop again' : 'Look again', stopping: 'Stopping' }[run.state] ?? 'Stop';
     show('stop', !['sealing', 'discarding'].includes(run.state));
     go('run', STATE_WORDS[run.state]);
     renderUsage();
@@ -768,13 +798,13 @@ export function openPage({ document, fetch, sessionStorage, navigator, scrollTo,
 
   function renderReview(run, problem) {
     go('review');
-    if (review?.id === run.id && review.sealId === run.sealId) {
-      if (problem) $('keep-error').textContent = problem.message;
+    if (review?.id === run.id && review.sealId === run.sealId && review.problem === run.problem) {
+      if (problem) showFailure(problem, $('keep-error'));
       return;
     }
     // The ticks were for other files, so none of them is carried over or guessed again.
-    const changed = review?.id === run.id;
-    review = { changed, id: run.id, sealId: run.sealId, ending: run.ending, github: run.request.source.kind === 'github', next: 0, shown: 0, ticked: new Set(), lists: { risky: 0, plain: 0, fixed: 0 } };
+    const changed = review?.id === run.id && Boolean(review.sealId);
+    review = { changed, id: run.id, sealId: run.sealId, problem: run.problem, ending: run.ending, github: run.request.source.kind === 'github', next: 0, shown: 0, ticked: new Set(), lists: { risky: 0, plain: 0, fixed: 0 } };
     for (const id of ['risky', 'plain', 'fixed']) {
       $(`${id}-files`).replaceChildren();
       show(`${id}-block`, false);
@@ -782,13 +812,15 @@ export function openPage({ document, fetch, sessionStorage, navigator, scrollTo,
     const exit = run.ending === 'exited' && Number.isInteger(run.exitCode) && run.exitCode !== 0
       ? ` It reported a problem (exit code ${run.exitCode}).` : '';
     $('review-ending').textContent = (ENDING_WORDS[run.ending] ?? 'The run has ended.') + exit;
-    $('review-cut').textContent = 'The run was cut off, so files may be incomplete. Nothing is ticked.';
+    $('review-cut').textContent = run.ending ? 'The run was cut off, so files may be incomplete. Nothing is ticked.' : 'The run did not go as planned, so files may be missing or incomplete. Nothing is ticked.';
     show('review-changed', changed);
     if (changed) $('review-title').focus();
     show('review-cut', run.ending !== 'exited' && Boolean(run.sealId));
     // Without a seal there is nothing that could be kept.
-    $('review-problem').textContent = `${run.problem ?? (run.sealId ? '' : 'The changes could not be collected.')}${run.sealId ? '' : ' You can only discard this run.'}`;
+    $('review-problem').textContent = `${run.problem ?? (run.sealId ? '' : 'The changes could not be collected.')}${run.sealId || run.canRetry ? '' : ' You can only discard this run.'}`;
     show('review-problem', Boolean(run.problem) || !run.sealId);
+    show('collect-block', !run.sealId && run.canRetry === true);
+    $('collect-error').textContent = '';
     show('review-intro', Boolean(run.sealId));
     show('keep', Boolean(run.sealId));
     show('keep-count', Boolean(run.sealId));
@@ -796,7 +828,7 @@ export function openPage({ document, fetch, sessionStorage, navigator, scrollTo,
     show('no-changes', false);
     show('more-block', false);
     clearErrors($('keep-form'));
-    if (problem && !changed) $('keep-error').textContent = problem.message;
+    if (problem && !changed) showFailure(problem, $('keep-error'));
     $('review-output').replaceChildren($('output'));
 
     const left = [...run.heldBack.map((path) => ({ path, reason: 'Git history, or probably a secret.' })), ...run.skipped];
@@ -808,6 +840,20 @@ export function openPage({ document, fetch, sessionStorage, navigator, scrollTo,
     countTicked();
     if (run.sealId) loadChanges();
   }
+
+  $('collect').onclick = async () => {
+    $('collect').disabled = true;
+    $('collect-error').textContent = '';
+    try {
+      await post(`/api/runs/${state.run.id}/collect`);
+      review = undefined; // so that the outcome is shown, whatever it is
+      await refresh();
+      if (view === 'review' && !state.run.sealId) $('collect-error').textContent = 'It did not work this time either.';
+    } catch (error) {
+      $('collect-error').textContent = error.message;
+    }
+    $('collect').disabled = false;
+  };
 
   async function loadChanges() {
     const current = review;
@@ -963,29 +1009,70 @@ export function openPage({ document, fetch, sessionStorage, navigator, scrollTo,
     } catch (error) {
       busy = false;
       if (view === 'signin') return;
-      showError(error, errorBox);
-      if (error.conflicts?.length > 0) {
-        errorBox.append(el('ul', {}, ...error.conflicts.map(({ path, reason }) => el('li', {}, el('span', { className: 'path' }, path), ` – ${reason}`))));
-      }
+      showFailure(error, errorBox);
       // Only these two mean that nothing happened. After anything else, ask what the state is now.
-      if (error.status !== 400 && error.code !== 'conflict') await refresh(error).catch(offline);
+      // A Finish that found only conflicts leads back to the review.
+      if (error.status !== 400 && (error.code !== 'conflict' || view !== 'review')) await refresh(error).catch(offline);
     } finally {
       busy = false;
       button.disabled = false;
     }
   }
 
+  /** An error of Keep, with the files that were in the way. */
+  function showFailure(error, box) {
+    showError(error, box);
+    if (error.conflicts?.length > 0) {
+      box.append(el('ul', {}, ...error.conflicts.map(({ path, reason }) => el('li', {}, el('span', { className: 'path' }, path), ` – ${reason}`))));
+    }
+  }
+
   let interruption; // why Keep stopped; a later look at the same state must not wipe it
   function renderInterruptedKeep(problem) {
     interruption = problem ?? interruption;
+    const gone = state.run.destinationGone;
     renderResult({
       title: 'Keeping files was interrupted',
-      text: 'Some of the files you chose may already be in your folder. The app can finish the rest. It skips files that are already there.',
+      text: gone
+        ? `The app cannot finish now, because the folder it was writing to is not there: ${gone}. Put the folder back, or connect its disk, and then press Finish.`
+        : 'Some of the files you chose may already be in your folder. The app can finish the rest. It skips files that are already there.',
       problem: interruption,
       button: 'Finish',
       action: () => keep({ sealId: state.run.sealId, changes: [] }, $('again'), $('result-error')),
     });
+    show('end-keep', Boolean(gone));
   }
+
+  $('end-keep').onclick = async () => {
+    // The folder may be back since the page looked. Then only Finish is right.
+    await refresh().catch(offline);
+    if (!state.run?.destinationGone) return;
+    const backup = state.run.backupFolder;
+    $('confirm-end-backup').replaceChildren(...(backup
+      ? ['The app saved the originals of files before it replaced or deleted them. They stay for 7 more days in: ', el('span', { className: 'path' }, backup)]
+      : ['The app had not replaced or deleted any of your files yet.']));
+    $('confirm-end').showModal();
+  };
+  $('confirm-end-cancel').onclick = () => $('confirm-end').close();
+  $('confirm-end-go').onclick = async () => {
+    $('confirm-end').close();
+    busy = true;
+    try {
+      const { written, conflicts } = await post(`/api/runs/${state.run.id}/end`);
+      state = await get('/api/state').catch(() => state); // knows where the originals are
+      ended = state.run?.id;
+      interruption = undefined;
+      renderResult({
+        title: 'The run is closed',
+        text: conflicts.length > 0 ? `${files(conflicts.length)} could not be completed, because the folder is gone. Those are listed first.` : 'Everything had been completed before the interruption.',
+        lists: [{ title: 'Not completed', items: conflicts }, { title: 'Completed before the interruption', items: written.map((path) => ({ path })) }],
+      });
+      busy = false;
+    } catch (error) {
+      busy = false;
+      if (view !== 'signin') await refresh(error).catch(offline);
+    }
+  };
 
   $('discard').onclick = () => $('confirm').showModal();
   $('confirm-cancel').onclick = () => $('confirm').close();

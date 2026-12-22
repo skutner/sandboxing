@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, test } from 'node:test';
 import { copyIn, readBaseline } from '../../src/workspace/copy-in.mjs';
-import { finishKeep, keep } from '../../src/workspace/keep.mjs';
+import { endKeep, finishKeep, isDestinationGone, keep } from '../../src/workspace/keep.mjs';
 import { seal, sealIdOf } from '../../src/workspace/seal.mjs';
 import { createRunFolders, openStateRoot, removeRun } from '../../src/workspace/state-root.mjs';
 
@@ -63,8 +63,10 @@ function attachDisk(t, size, format) {
   fs.mkdirSync(mount);
   hdiutil('create', '-size', size, '-fs', format, '-volname', 'SBXTEST', image);
   attached.set(mount, folder);
-  hdiutil('attach', image, '-nobrowse', '-mountpoint', mount);
-  return { folder, mount, detach: () => { hdiutil('detach', mount, '-force'); attached.delete(mount); } };
+  const attach = () => hdiutil('attach', image, '-nobrowse', '-mountpoint', mount);
+  attach();
+  const detach = () => { hdiutil('detach', mount, '-force'); attached.delete(mount); };
+  return { folder, mount, detach, reattach: () => { detach(); attach(); attached.set(mount, folder); } };
 }
 
 /**
@@ -243,7 +245,7 @@ describe('keep', { concurrency: true }, () => {
     const expected = await reference.keep({ onStep: (name) => steps.push(name) });
     if (!hardLinks) steps.splice(steps.indexOf('linked'), 1, 'claimed');
     const wanted = tree(reference.project);
-    assert.deepEqual([...new Set(steps)].sort(), ['applied', 'backed-up', hardLinks ? 'linked' : 'claimed', 'deleted', 'folder', 'journal', 'placed', 'temp-created', 'temp-written'].sort());
+    assert.deepEqual([...new Set(steps)].sort(), ['announced', 'applied', 'backed-up', hardLinks ? 'linked' : 'claimed', 'deleted', 'folder', 'journal', 'placed', 'temp-created', 'temp-written'].sort());
     t.diagnostic(`${steps.length} steps: ${steps.join(', ')}`);
 
     await Promise.all(steps.map(async (name, i) => {
@@ -294,6 +296,102 @@ describe('keep', { concurrency: true }, () => {
       assert.deepEqual([result.written, result.conflicts.map((conflict) => conflict.path)], [[], [name]], `${moment} ${name}`);
       assert.deepEqual(fs.readFileSync(path.join(run.project, name)), mine);
     }
+  });
+
+  /** Keeps `names`, and stops after the step `when` as a crash would. */
+  async function interrupt(run, when, names, more) {
+    const stop = new Error('stop');
+    await assert.rejects(run.keep({ ...(names && { numbers: names.map(run.number) }), ...more, onStep: (name) => { if (name === when) throw stop; } }), stop);
+  }
+
+  test('a Finish that changes nothing forgets the Keep, and another choice can be kept', posix, async (t) => {
+    for (const when of ['journal', 'backed-up', 'temp-written']) {
+      const run = await setUp(t, EDITS);
+      await interrupt(run, when, ['a.txt']);
+      write(run.project, { 'a.txt': 'mine' });
+      const result = await finishKeep({ paths: run.paths });
+      assert.deepEqual([result.written, result.conflicts.map((conflict) => conflict.path)], [[], ['a.txt']], when);
+      assert.deepEqual(fs.readdirSync(run.project).sort(), ['a.txt', 'b.txt', 'dir', 'untouched'], 'no temporary file is left');
+      assert.equal(fs.existsSync(run.paths.journal), false, when);
+      assert.deepEqual(await run.keep({ numbers: [run.number('b.txt')] }), { written: ['b.txt'], conflicts: [] });
+      assert.equal(tree(run.project)['a.txt'], '644 mine');
+    }
+  });
+
+  test('a Finish that finds its own change edited does not count as one that changed nothing', posix, async (t) => {
+    // `written` is empty here too, but the only copy of the original is in `backup`.
+    for (const [when, name] of [['placed', 'a.txt'], ['deleted', 'b.txt'], ['announced', 'a.txt']]) {
+      const run = await setUp(t, EDITS);
+      await interrupt(run, when, [name]);
+      write(run.project, { [name]: 'mine' });
+      const result = await finishKeep({ paths: run.paths });
+      assert.deepEqual([result.written, result.conflicts.map((conflict) => conflict.path)], [[], [name]], when);
+      assert.equal(JSON.parse(fs.readFileSync(run.paths.journal, 'utf8')).state, 'done', when);
+      assert.equal(fs.readFileSync(path.join(run.paths.backup, String(run.number(name)), name), 'utf8'), name[0], 'the original is kept');
+    }
+    // A journal of an older version does not say whether anything was changed.
+    const old = await setUp(t, EDITS);
+    await interrupt(old, 'journal', ['a.txt']);
+    const { untouched, ...journal } = JSON.parse(fs.readFileSync(old.paths.journal, 'utf8'));
+    assert.equal(untouched, true);
+    fs.writeFileSync(old.paths.journal, JSON.stringify(journal));
+    write(old.project, { 'a.txt': 'mine' });
+    await finishKeep({ paths: old.paths });
+    assert.equal(fs.existsSync(old.paths.journal), true);
+  });
+
+  test('a Keep whose folder is gone can be ended: what was not finished is listed, and the originals stay', posix, async (t) => {
+    const run = await setUp(t, EDITS);
+    let placed = 0;
+    const stop = new Error('stop');
+    // The order is: delete b.txt, replace a.txt, then dir/c.txt, which is cut off after its backup.
+    await assert.rejects(run.keep({ onStep: (name) => { if (name === 'placed') placed += 1; if (name === 'backed-up' && placed === 1) throw stop; } }), stop);
+    await assert.rejects(endKeep({ paths: run.paths }), { code: 'busy' }, 'never while the folder is there');
+    assert.equal(JSON.parse(fs.readFileSync(run.paths.journal, 'utf8')).state, 'working');
+    fs.renameSync(run.project, `${run.project}-away`);
+    const away = tree(`${run.project}-away`);
+    await assert.rejects(finishKeep({ paths: run.paths }), { code: 'failed', message: /no longer there\. Put it back/ });
+    const result = await endKeep({ paths: run.paths });
+    assert.deepEqual(result.written, ['a.txt', 'b.txt']);
+    assert.deepEqual(result.conflicts.map(({ path: name, reason }) => [name, /backup folder/.test(reason) ? 'maybe' : reason]), [['dir/c.txt', 'maybe'], ['new/deep/d.txt', 'It was not written, as far as the app knows.']]);
+    assert.deepEqual(await endKeep({ paths: run.paths }), result, 'safe to repeat');
+    assert.deepEqual(await finishKeep({ paths: run.paths }), result);
+    assert.equal(fs.existsSync(run.project), false, 'nothing is created');
+    assert.deepEqual(tree(`${run.project}-away`), away);
+    for (const [name, text] of [['a.txt', 'a'], ['b.txt', 'b']]) assert.equal(fs.readFileSync(path.join(run.paths.backup, String(run.number(name)), name), 'utf8'), text);
+    await removeRun(run.paths); // possible now
+    const none = await setUp(t, EDITS);
+    await assert.rejects(endKeep({ paths: none.paths }), { code: 'not-found' });
+  });
+
+  test('only a folder that does not exist, and that Finish cannot create, counts as gone', notRoot, async (t) => {
+    const base = tempFolder(t);
+    const at = (name) => path.join(base, name);
+    write(base, { file: '', 'folder/x': '', 'closed/inner/x': '' });
+    fs.symlinkSync(at('nowhere'), at('dead'));
+    fs.symlinkSync(at('folder'), at('link'));
+    const gone = (name, isNew = false) => isDestinationGone({ destination: at(name), isNew });
+    assert.deepEqual(['folder', 'file', 'dead', 'link', 'none', 'none/deeper', 'file/deeper'].map((name) => gone(name)), [false, false, false, false, true, true, true]);
+    assert.deepEqual([gone('none', true), gone('none/deeper', true), gone('link/new', true)], [false, true, true], 'a new folder for a GitHub project');
+    fs.chmodSync(at('closed'), 0);
+    const hidden = gone('closed/inner');
+    fs.chmodSync(at('closed'), 0o700);
+    assert.equal(hidden, false, 'a question that failed is not an answer');
+  });
+
+  test('a new folder whose place is gone cannot be finished, and is not created elsewhere', posix, async (t) => {
+    const run = await setUp(t, { github: true, files: { x: '1' } });
+    const parent = path.join(run.base, 'parent');
+    fs.mkdirSync(parent);
+    const destination = path.join(parent, 'kept');
+    await interrupt(run, 'journal', undefined, { destination });
+    fs.rmdirSync(parent);
+    await assert.rejects(finishKeep({ paths: run.paths }), { code: 'failed', message: /no longer there/ });
+    fs.symlinkSync(run.project, parent);
+    await assert.rejects(finishKeep({ paths: run.paths }), { code: 'failed', message: /no longer there/ });
+    assert.deepEqual(fs.readdirSync(run.project), [], 'nothing is made through a link');
+    fs.unlinkSync(parent);
+    assert.deepEqual((await endKeep({ paths: run.paths })).conflicts, [{ path: 'x', reason: 'It was not written.' }]);
   });
 
   test('a destination that became a link is not written to, and works again when it is back', posix, async (t) => {
@@ -422,6 +520,26 @@ describe('keep, on other disks', () => {
       assert.equal(fs.statSync(path.join(destination, 'b')).size, 6e6);
     } finally {
       detach();
+    }
+  });
+
+  test('a new file that was cut off is recognised after its disk was disconnected', mac, async (t) => {
+    for (const format of ['ExFAT', 'MS-DOS']) {
+      const { mount, detach, reattach } = attachDisk(t, '40m', format);
+      try {
+        const run = await setUp(t, { github: true, files: { a: '1', b: '2' } });
+        const destination = path.join(mount, 'kept');
+        const stop = new Error('stop');
+        await assert.rejects(run.keep({ destination, onStep: (name) => { if (name === 'claimed') throw stop; } }), stop);
+        const number = () => fs.statSync(path.join(destination, 'a'), { bigint: true }).ino;
+        const before = number();
+        reattach();
+        t.diagnostic(`${format}: file number ${before} became ${number()}`);
+        assert.deepEqual(await finishKeep({ paths: run.paths }), { written: ['a', 'b'], conflicts: [] }, format);
+        assert.equal(fs.readFileSync(path.join(destination, 'a'), 'utf8'), '1');
+      } finally {
+        detach();
+      }
     }
   });
 

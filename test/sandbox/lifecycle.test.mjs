@@ -10,6 +10,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { after, before, describe, test } from 'node:test';
@@ -21,7 +22,7 @@ import { computerFacts } from '../../src/engine/policy.mjs';
 import { networkSetup } from '../../src/limits/index.mjs';
 import { openProcessTable } from '../../src/limits/macos.mjs';
 import { openManager } from '../../src/runs/manager.mjs';
-import { openStateRoot } from '../../src/workspace/state-root.mjs';
+import { createRunFolders, openStateRoot } from '../../src/workspace/state-root.mjs';
 
 const windows = process.platform === 'win32';
 const mac = process.platform === 'darwin';
@@ -388,4 +389,37 @@ test('the app itself: signs in, runs, stops cleanly with Ctrl+C, and shows the r
   assert.equal(await third.exited, 0);
   assert.deepEqual(fs.readdirSync(home), ['.sandboxing'], 'nothing else is left in the home folder');
   assert.deepEqual(fs.readdirSync(path.join(home, '.sandboxing', 'runs')), []);
+});
+
+test('the app itself: says what is in the way of the next run when it closes, and names a port that is in use', { timeout: 120000, skip: windows && 'needs POSIX signals and HOME' }, async (t) => {
+  const env = await setUp(t);
+  const home = path.join(env.base, 'home');
+  fs.mkdirSync(home);
+  const { root } = await openStateRoot({ base: home });
+  const { paths } = await createRunFolders(root, '0123456789abcdef');
+  fs.writeFileSync(paths.record, '{"state":"runn');
+  fs.mkdirSync(path.join(paths.backup, '1'));
+  const program = fileURLToPath(new URL('../../bin/sandboxing.mjs', import.meta.url));
+  const launch = (...options) => {
+    const app = spawn(process.execPath, [program, '--no-browser', ...options], { env: { ...process.env, HOME: home }, stdio: ['ignore', 'pipe', 'pipe'] });
+    t.after(() => app.kill('SIGKILL'));
+    const said = { stdout: '', stderr: '' };
+    for (const name of ['stdout', 'stderr']) app[name].on('data', (data) => { said[name] += data; });
+    return { app, said, ended: once(app, 'close').then(([code]) => code) };
+  };
+
+  const other = net.createServer().listen(0, '127.0.0.1');
+  t.after(() => other.close());
+  await once(other, 'listening');
+  const refused = launch('--port', String(other.address().port));
+  assert.equal(await refused.ended, 1);
+  assert.equal(refused.said.stderr, `Another program already uses port ${other.address().port}. Choose another one with --port, or leave --port out to get a free one.\n`);
+
+  const { app, said, ended } = launch();
+  await until(() => /signing in/.test(said.stdout), 'the app has started');
+  app.kill('SIGINT');
+  assert.equal(await ended, 0, said.stderr);
+  const closing = said.stdout.slice(said.stdout.indexOf('Stopping'));
+  assert.ok(closing.includes(`First save a copy of this folder in another place: ${paths.backup}`), closing);
+  assert.doesNotMatch(closing, /Start the app again to end them/, 'a new start cannot do that without the record');
 });

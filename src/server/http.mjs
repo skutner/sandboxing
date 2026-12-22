@@ -156,7 +156,7 @@ export async function startServer({ manager, port = 0, print = console.log, time
   }
 
   server.listen(port, ADDRESS);
-  await once(server, 'listening');
+  await once(server, 'listening').catch((error) => { throw portProblem(error, port); });
   host = `${ADDRESS}:${server.address().port}`;
   const url = `http://${host}/`;
   say(`Open ${url} in your browser.`);
@@ -171,6 +171,13 @@ export async function startServer({ manager, port = 0, print = console.log, time
       await closed;
     },
   };
+}
+
+/** Says in plain words why the server could not start on the chosen port. */
+function portProblem(error, port) {
+  const why = { EADDRINUSE: 'Another program already uses', EACCES: 'Your computer does not let this app use' }[error.code];
+  if (!why) return error;
+  return new AppError('unavailable', `${why} port ${port}. Choose another one with --port, or leave --port out to get a free one.`, { cause: error });
 }
 
 /** Reads a JSON object. Counts the bytes that really arrive, because a length header can be missing. */

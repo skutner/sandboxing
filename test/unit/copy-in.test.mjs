@@ -242,10 +242,10 @@ describe('copy-in', { concurrency: true }, () => {
 
   test('stops before the disk is full, and at a limit in bytes', posix, async (t) => {
     const { copy } = await setUp(t, { a: '12345' });
-    await assert.rejects(copy({ minFreeMb: Number.MAX_SAFE_INTEGER }), { code: 'too-large', message: /free disk space/ });
+    await assert.rejects(copy({ minFreeMb: Number.MAX_SAFE_INTEGER }), { code: 'low-space', message: /free disk space/ });
     const { paths } = await setUp(t);
     write(paths.work, { a: '12345', b: '12345' });
-    await assert.rejects(readBaseline({ paths, minFreeMb: Number.MAX_SAFE_INTEGER }), { code: 'too-large', message: /free disk space/ });
+    await assert.rejects(readBaseline({ paths, minFreeMb: Number.MAX_SAFE_INTEGER }), { code: 'low-space', message: /free disk space/ });
     await assert.rejects(readBaseline({ paths, maxBytes: 9 }), { code: 'too-large' });
     assert.equal((await readBaseline({ paths, maxBytes: 10 })).baseline.files.length, 2);
   });
