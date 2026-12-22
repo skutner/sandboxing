@@ -12,7 +12,7 @@ import { diffOf } from '../../src/workspace/diff.mjs';
 import { keep } from '../../src/workspace/keep.mjs';
 import { seal } from '../../src/workspace/seal.mjs';
 import { createRunFolders, lockBox, openStateRoot } from '../../src/workspace/state-root.mjs';
-import { renameFolder } from '../../src/workspace/files.mjs';
+import { readJson, renamePatiently, writeJson } from '../../src/workspace/files.mjs';
 
 const posix = { skip: process.platform === 'win32' && 'needs POSIX files', timeout: 60000 };
 const notRoot = { ...posix, skip: posix.skip || (process.getuid?.() === 0 && 'root can read everything') };
@@ -373,12 +373,24 @@ test('a folder that Windows still holds for a moment is waited for, and other er
   };
   for (const code of ['EPERM', 'EACCES', 'EBUSY']) {
     const busy = failing(3, code);
-    await renameFolder('a', 'b', { rename: busy.rename, patient: true });
+    await renamePatiently('a', 'b', { rename: busy.rename, patient: true });
     assert.equal(busy.calls(), 4, code);
   }
   const gone = failing(1, 'ENOENT');
-  await assert.rejects(renameFolder('a', 'b', { rename: gone.rename, patient: true }), { code: 'ENOENT' });
+  await assert.rejects(renamePatiently('a', 'b', { rename: gone.rename, patient: true }), { code: 'ENOENT' });
   const elsewhere = failing(1, 'EPERM');
-  await assert.rejects(renameFolder('a', 'b', { rename: elsewhere.rename, patient: false }), { code: 'EPERM' });
+  await assert.rejects(renamePatiently('a', 'b', { rename: elsewhere.rename, patient: false }), { code: 'EPERM' });
   assert.deepEqual([gone.calls(), elsewhere.calls()], [1, 1]);
+});
+
+test('a state file is saved while another program reads it', async (t) => {
+  const folder = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'sbx-')));
+  t.after(() => fs.rmSync(folder, { recursive: true, force: true }));
+  const file = path.join(folder, 'run.json');
+  await writeJson(file, { n: 1 });
+  const reader = fs.openSync(file, 'r'); // Windows does not replace the file until this is closed
+  setTimeout(() => fs.closeSync(reader), 500);
+  await writeJson(file, { n: 2 });
+  assert.deepEqual(await readJson(file), { n: 2 });
+  assert.deepEqual(fs.readdirSync(folder), ['run.json']);
 });

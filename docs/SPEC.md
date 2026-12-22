@@ -287,7 +287,7 @@ P1 starts after the coordinator hands over `prototypes/limits` and the workflow.
 | timeSeconds | 600 | 5 to 86400 |
 | diskMb (growth) | 2048 | 50 to free space minus 1 GB |
 
-**Runner protocol**: JSON lines, 1 MB maximum. In: `start`, `stop`; end-of-file means the app died. Out: `ready` (with limits read back), `output { stream, base64 }`, `usage { memoryMb, processes }` once a second, `ended { exitCode, timedOut, stoppedFor, usage, warnings }`. Exit without `ended` is `runner-lost`.
+**Runner protocol**: JSON lines, 1 MB maximum. In: `start`, `stop`; end-of-file means the app died. Out: `ready` (with limits read back), `output { stream, base64 }`, `usage { memoryMb, processes }` once a second, `ended { exitCode, timedOut, stoppedFor, usage, warnings }`. Exit without `ended` is `runner-lost`. A stop that comes before `start` was sent is final, and the command is never sent. One that comes while the engine starts the program ends it as soon as the engine is ready, so the program can run for a moment.
 
 **Workspace**
 - `copyIn(source, work) -> { manifest, skipped[], heldBack[] }`

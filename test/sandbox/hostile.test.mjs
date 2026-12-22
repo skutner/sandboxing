@@ -221,10 +221,13 @@ async function setUp(t, kind) {
   const origin = /http:\/\/127\.0\.0\.1:\d+/.exec(terminal)[0];
   let token;
 
-  /** Asks the server. Every answer must be plain text, whatever it is about. */
+  /**
+   * Asks the server. Every answer must be plain text, whatever it is about. Each request has a
+   * connection of its own: this test blocks for seconds, and could reuse one that was closed meanwhile.
+   */
   env.ask = async (method, where, body) => {
     const answer = await fetch(origin + where, {
-      method, body: body && JSON.stringify(body), headers: { Origin: origin, 'Content-Type': 'application/json', ...(token && { Authorization: `Bearer ${token}` }) },
+      method, body: body && JSON.stringify(body), headers: { Origin: origin, 'Content-Type': 'application/json', Connection: 'close', ...(token && { Authorization: `Bearer ${token}` }) },
     });
     const text = await answer.text();
     assert.match(answer.headers.get('content-type'), /^application\/(json|x-ndjson); charset=utf-8$/);

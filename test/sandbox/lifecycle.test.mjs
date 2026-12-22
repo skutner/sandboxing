@@ -78,13 +78,13 @@ function marked({ marker, scope }) {
   });
 }
 
-async function until(condition, what, ms = 30000) {
+async function until(condition, what, { ms = 30000, explain = () => '' } = {}) {
   const began = performance.now();
   while (performance.now() - began < ms) {
     if (await condition()) return;
     await sleep(20);
   }
-  assert.fail(`never happened: ${what}`);
+  assert.fail(`never happened: ${what} ${explain()}`);
 }
 
 // ---------------------------------------------------------------------------
@@ -161,7 +161,7 @@ async function setUp(t) {
         if (settled.includes(state)) { console.log(JSON.stringify({ state, ending, problem })); settled.length = 0; }
       }, 20);`, JSON.stringify({ root, request, archive, capabilities: CAPABILITIES, settled: SETTLED })], { stdio: ['ignore', 'pipe', 'inherit'] });
     env.said = once(env.app.stdout, 'data').then(([line]) => JSON.parse(line));
-    env.said.catch(() => {});
+    env.said.then((end) => { env.heard = end; }, () => {});
   };
   env.restart = async (options = {}) => {
     env.manager = await openManager({ root, selfTest: async () => CAPABILITIES, ...options });
@@ -220,7 +220,7 @@ describe('killed in the middle', { concurrency: 3 }, () => {
         env.startApp(wanted, path.join(shared, 'big.tar.gz'));
 
         // First the proof that everything is alive.
-        await until(() => env.record()?.phase === phase && atWork(env.record().paths) >= enough, `${phase} is at work`);
+        await until(() => env.record()?.phase === phase && atWork(env.record().paths) >= enough, `${phase} is at work`, { explain: () => JSON.stringify({ heard: env.heard, exitCode: env.app.exitCode, state: env.record()?.state, phase: env.record()?.phase }) });
         const { id, paths, refs: [ref] } = env.record();
         const processes = phase === 'extract' ? 1 : 2;
         if (!windows) assert.ok(marked(ref).length >= processes, `${processes} processes carry the marker`);

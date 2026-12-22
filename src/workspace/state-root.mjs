@@ -10,7 +10,7 @@ import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { AppError, runPaths } from '../contracts.mjs';
-import { big, hashFile, lstatOrNull, readJournal, readJson, renameFolder, walk, writeJson } from './files.mjs';
+import { big, hashFile, lstatOrNull, readJournal, readJson, renamePatiently, walk, writeJson } from './files.mjs';
 
 const run = promisify(execFile);
 const windows = process.platform === 'win32';
@@ -315,7 +315,7 @@ async function hideBox(paths) {
   if (stat === null) return;
   if (stat.isDirectory()) await unlockBox(paths);
   try {
-    await renameFolder(paths.box, path.join(paths.run, `${HIDDEN}${randomBytes(8).toString('hex')}`));
+    await renamePatiently(paths.box, path.join(paths.run, `${HIDDEN}${randomBytes(8).toString('hex')}`));
   } catch (error) {
     throw new AppError('failed', `The files could not be deleted yet. You can remove this folder yourself: ${paths.run}`, { cause: error });
   }

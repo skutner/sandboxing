@@ -27,10 +27,11 @@ export const byPath = (a, b) => Buffer.compare(Buffer.from(a.path), Buffer.from(
 const HELD = new Set(['EPERM', 'EACCES', 'EBUSY']);
 
 /**
- * Renames a folder of a run. Windows can hold a folder for a moment after the last program in it
- * ended, and says that it is not permitted. Waits up to ten seconds for that.
+ * Renames a file or folder of the app. Windows refuses that while a program has it open, or the
+ * file that it replaces: a virus scanner, a backup, or the last program of a run that just ended.
+ * Waits up to ten seconds for that.
  */
-export async function renameFolder(from, to, { rename = fs.rename, patient = process.platform === 'win32' } = {}) {
+export async function renamePatiently(from, to, { rename = fs.rename, patient = process.platform === 'win32' } = {}) {
   for (let tries = patient ? 100 : 1; ; tries -= 1) {
     try {
       await rename(from, to);
@@ -90,7 +91,7 @@ export async function writeJson(file, value) {
   } finally {
     await handle.close();
   }
-  await fs.rename(temp, file);
+  await renamePatiently(temp, file);
   await syncFolder(path.dirname(file));
 }
 

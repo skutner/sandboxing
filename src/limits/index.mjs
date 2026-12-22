@@ -155,7 +155,8 @@ export function startRunner({ ref, spec, limits, onOutput = () => {}, onUsage = 
   });
   child.stdin.on('error', () => {}); // the runner is gone; `exited` says so
   child.stderr.on('data', (data) => { log = (log + data).slice(-4000); });
-  child.stdin.write(first);
+  // A stop that came first is final: the runner then never hears of the command.
+  child.once('spawn', () => { if (asked) child.stdin.end(); else child.stdin.write(first); });
 
   const stop = (why = 'stopped') => {
     asked ??= why;

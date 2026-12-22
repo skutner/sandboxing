@@ -171,6 +171,7 @@ describe('limits', { concurrency: true }, () => {
     run.stop('interrupted');
     const { ending, confirmed } = await run.done;
     assert.deepEqual({ ending, confirmed }, { ending: 'interrupted', confirmed: true });
+    assert.equal(await run.ready, null, 'the runner never heard of the command');
     assert.equal(beats(run.paths), 0, 'the program never ran');
     await assertDead(run.paths);
   });
